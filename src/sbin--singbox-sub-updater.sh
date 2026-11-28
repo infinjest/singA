@@ -1,5 +1,5 @@
 #!/bin/sh
-# singbox-sub-updater v7.1 — vless (xhttp/ws/grpc/reality) & amneziawg/wireguard support
+# singbox-sub-updater v7.2 — vless (xhttp/ws/grpc/reality, encryption), hysteria2/hy2 & amneziawg/wireguard support
 
 LOCKFILE="/var/run/singbox-sub.lock"
 RESULT_FILE="/var/run/singbox-sub.result"
@@ -65,13 +65,14 @@ BEGIN {
 }
 {
     sub(/\r$/, "", $0)
-    if (!match($0, /^(vless|amneziawg|wireguard):\/\//)) next
+    if (!match($0, /^(vless|amneziawg|wireguard|hysteria2|hy2):\/\//)) next
 
     type = "vless"
     if (match($0, /^amneziawg:\/\//)) type = "amneziawg"
     if (match($0, /^wireguard:\/\//)) type = "wireguard"
+    if (match($0, /^(hysteria2|hy2):\/\//)) type = "hysteria2"
 
-    sub(/^(vless|amneziawg|wireguard):\/\//, "", $0)
+    sub(/^(vless|amneziawg|wireguard|hysteria2|hy2):\/\//, "", $0)
     line = $0
     tag = ""; query = ""; uuid = ""; host = ""; port = "443"
 
@@ -95,8 +96,12 @@ BEGIN {
         idx = index(addr, ":")
         if (idx > 0) { host = substr(addr, 1, idx - 1); port = substr(addr, idx + 1) } else host = addr
     }
+    port_raw = port
     sub(/[^0-9].*$/, "", port)
     if (port == "") port = "443"
+    # hysteria2: "host:443,5000-6000" / "host:20000-30000" carry the port-hopping list in the authority
+    hy_ports = ""
+    if (type == "hysteria2" && port_raw ~ /^[0-9]+([,-][0-9]+)+$/) hy_ports = port_raw
 
     if (tag == "") tag = "Node_" host "_" port
 
@@ -108,6 +113,7 @@ BEGIN {
     awg_s1 = "0"; awg_s2 = "0"
     awg_h1 = "0"; awg_h2 = "0"; awg_h3 = "0"; awg_h4 = "0"
     awg_extra = ""
+    enc = ""; hy_pw = ""; hy_obfs = ""; hy_obfs_pw = ""; hy_insecure = ""; hy_mport = ""; hy_omin = ""; hy_omax = ""
 
     if (query != "") {
         n = split(query, params, "&")
@@ -125,6 +131,16 @@ BEGIN {
             if (kv[1] == "host")     thost = url_decode(kv[2])
             if (kv[1] == "mode")     mode = kv[2]
             if (kv[1] == "flow")     flow = kv[2]
+            if (kv[1] == "encryption") enc = url_decode(kv[2])
+            if (type == "hysteria2") {
+                if (kv[1] == "peer" && sni == "") sni = url_decode(kv[2])
+                if (kv[1] == "obfs")          hy_obfs = tolower(kv[2])
+                if (kv[1] == "obfs-password") hy_obfs_pw = url_decode(kv[2])
+                if (kv[1] == "mport")         hy_mport = kv[2]
+                if (kv[1] == "obfs-min-packet-size" && kv[2] ~ /^[0-9]+$/) hy_omin = kv[2]
+                if (kv[1] == "obfs-max-packet-size" && kv[2] ~ /^[0-9]+$/) hy_omax = kv[2]
+                if ((kv[1] == "insecure" || kv[1] == "allowInsecure") && (kv[2] == "1" || kv[2] == "true")) hy_insecure = "1"
+            }
             if (kv[1] == "serviceName") service_name = url_decode(kv[2])
 
             if (kv[1] == "publickey") awg_pubkey = kv[2]
@@ -146,6 +162,25 @@ BEGIN {
         }
     }
 
+    # hysteria2: the userinfo is the auth string (password), not a UUID. Everything optional goes
+    # into awg_extra, the verbatim ",\"key\":\"value\"" slot the JSON builder appends (shared with amneziawg).
+    if (type == "hysteria2") {
+        hy_pw = url_decode(uuid); uuid = ""
+        gsub(/[[:cntrl:]]/, "", hy_pw); gsub(/[[:cntrl:]]/, "", hy_obfs_pw)
+        if (hy_mport ~ /^[0-9,:-]+$/) {
+            if (hy_ports == "") hy_ports = hy_mport; else hy_ports = hy_ports "," hy_mport
+        }
+        if (hy_insecure == "1") awg_extra = awg_extra ",\"insecure\":\"1\""
+        if (hy_ports != "")     awg_extra = awg_extra ",\"server_ports\":\"" hy_ports "\""
+        if (hy_obfs == "salamander" || hy_obfs == "gecko") {
+            xv = hy_obfs_pw; gsub(/["\\]/, "\\\\&", xv)
+            awg_extra = awg_extra ",\"obfs\":\"" hy_obfs "\",\"obfs_password\":\"" xv "\""
+            if (hy_omin != "") awg_extra = awg_extra ",\"obfs_min_packet_size\":\"" hy_omin "\""
+            if (hy_omax != "") awg_extra = awg_extra ",\"obfs_max_packet_size\":\"" hy_omax "\""
+        }
+    }
+    gsub(/[[:cntrl:]]/, "", enc)
+
     # gRPC: the compiler takes the service name from "path"
     if (transport == "grpc" && path == "") path = service_name
 
@@ -162,6 +197,8 @@ BEGIN {
     gsub(/["\\]/, "\\\\&", thost)
     gsub(/["\\]/, "\\\\&", mode)
     gsub(/["\\]/, "\\\\&", flow)
+    gsub(/["\\]/, "\\\\&", enc)
+    gsub(/["\\]/, "\\\\&", hy_pw)
     gsub(/["\\]/, "\\\\&", awg_pubkey)
     gsub(/["\\]/, "\\\\&", awg_addr)
     gsub(/["\\]/, "\\\\&", awg_jc)
@@ -189,6 +226,8 @@ BEGIN {
     print "thost=" thost
     print "mode=" mode
     print "flow=" flow
+    print "encryption=" enc
+    print "password=" hy_pw
     print "peer_public_key=" awg_pubkey
     print "local_address="   awg_addr
     print "jc=" awg_jc
@@ -211,7 +250,7 @@ fetch_and_decode() {
     curl -sL --max-filesize 2097152 --connect-timeout 10 --max-time 30 "$url" > "$raw"
     [ $? -eq 0 ] && [ -s "$raw" ] || { rm -f "$raw"; return 1; }
 
-    if ! grep -qE "(vless|amneziawg|wireguard)://" "$raw"; then
+    if ! grep -qE "(vless|amneziawg|wireguard|hysteria2|hy2)://" "$raw"; then
         if command -v base64 >/dev/null 2>&1; then
             base64 -d "$raw" > "${raw}.dec" 2>/dev/null
         else
@@ -235,7 +274,7 @@ build_nodes_json() {
                 n_trn="none"; n_path=""; n_thost=""; n_mode=""; n_flow=""
                 n_pub=""; n_addr=""; n_jm="0"; n_jx="0"
                 n_jc="0"; n_s1="0"; n_s2="0"; n_h1="0"; n_h2="0"; n_h3="0"; n_h4="0"
-                n_ex=""
+                n_ex=""; n_enc=""; n_pw=""
                 ;;
             type=*)            n_t="${line#*=}"    ;;
             tag=*)             n_tag="${line#*=}"  ;;
@@ -251,6 +290,8 @@ build_nodes_json() {
             thost=*)           n_thost="${line#*=}" ;;
             mode=*)            n_mode="${line#*=}" ;;
             flow=*)            n_flow="${line#*=}" ;;
+            encryption=*)      n_enc="${line#*=}"  ;;
+            password=*)        n_pw="${line#*=}"   ;;
             peer_public_key=*) n_pub="${line#*=}"  ;;
             local_address=*)   n_addr="${line#*=}" ;;
             jc=*)              n_jc="${line#*=}"   ;;
@@ -268,8 +309,13 @@ build_nodes_json() {
                     [ "$first" -eq 0 ] && json_out="${json_out},"
                     if [ "$n_t" = "amneziawg" ]; then
                         json_out="${json_out}{\"type\":\"${n_t}\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"uuid\":\"${n_id}\",\"security\":\"${n_sec}\",\"sni\":\"${n_sni}\",\"pbk\":\"${n_pbk}\",\"sid\":\"${n_sid}\",\"transport\":\"${n_trn}\",\"path\":\"${n_path}\",\"thost\":\"${n_thost}\",\"mode\":\"${n_mode}\",\"peer_public_key\":\"${n_pub}\",\"local_address\":\"${n_addr}\",\"jc\":\"${n_jc}\",\"jmin\":\"${n_jm}\",\"jmax\":\"${n_jx}\",\"s1\":\"${n_s1}\",\"s2\":\"${n_s2}\",\"h1\":\"${n_h1}\",\"h2\":\"${n_h2}\",\"h3\":\"${n_h3}\",\"h4\":\"${n_h4}\"${n_ex}}"
+                    elif [ "$n_t" = "hysteria2" ]; then
+                        json_out="${json_out}{\"type\":\"hysteria2\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"password\":\"${n_pw}\",\"sni\":\"${n_sni}\"${n_ex}}"
                     else
-                        json_out="${json_out}{\"type\":\"${n_t}\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"uuid\":\"${n_id}\",\"security\":\"${n_sec}\",\"sni\":\"${n_sni}\",\"pbk\":\"${n_pbk}\",\"sid\":\"${n_sid}\",\"transport\":\"${n_trn}\",\"path\":\"${n_path}\",\"thost\":\"${n_thost}\",\"mode\":\"${n_mode}\",\"flow\":\"${n_flow}\",\"peer_public_key\":\"${n_pub}\",\"local_address\":\"${n_addr}\"}"
+                        # "encryption" only when the link has one: nodes without it keep the exact JSON as before
+                        n_encj=""
+                        if [ -n "$n_enc" ] && [ "$n_enc" != "none" ]; then n_encj=",\"encryption\":\"${n_enc}\""; fi
+                        json_out="${json_out}{\"type\":\"${n_t}\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"uuid\":\"${n_id}\",\"security\":\"${n_sec}\",\"sni\":\"${n_sni}\",\"pbk\":\"${n_pbk}\",\"sid\":\"${n_sid}\",\"transport\":\"${n_trn}\",\"path\":\"${n_path}\",\"thost\":\"${n_thost}\",\"mode\":\"${n_mode}\",\"flow\":\"${n_flow}\",\"peer_public_key\":\"${n_pub}\",\"local_address\":\"${n_addr}\"${n_encj}}"
                     fi
                     first=0
                 fi

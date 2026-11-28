@@ -3,24 +3,38 @@ local uci  = require "uci".cursor()
 local json = require "luci.jsonc"
 package.path = package.path .. ";/usr/lib/singbox/?.lua"
 local validate = require "validate"
+local C        = require "common"
 
 local RUN_CONFIG    = "/var/run/sing-box_running.json"
-local pid_f = io.popen("awk '/^Pid:/{print $2; exit}' /proc/self/status 2>/dev/null")
-local pid   = pid_f and pid_f:read("*l") or ""
-if pid_f then pid_f:close() end
-if not pid or pid == "" or not pid:match("^%d+$") then pid = tostring(os.time()) end
-local TMP_CONFIG    = "/var/run/sing-box_tmp_" .. pid .. ".json"
-local SUB_CACHE_DIR = "/etc/sing-box/sub_cache"
+local TMP_CONFIG    = "/var/run/sing-box_tmp_" .. (C.own_pid() or tostring(os.time())) .. ".json"
+
+-- Warnings go to syslog; the text is reduced to a safe charset (it ends up inside a shell command)
+local function log_warn(msg)
+    msg = tostring(msg):gsub("[^%w _%.:,%-]", "?")
+    os.execute("logger -t singbox-compiler \"WARN: " .. msg .. "\"")
+end
+
+-- A list used in two places of the config needs its own copy: luci.jsonc writes null for a table it has
+-- already serialised
+local function copy_list(t)
+    local c = {}
+    for i, v in ipairs(t) do c[i] = v end
+    return c
+end
+
+local function local_rule_set(tag, path)
+    return { tag = tag, type = "local", format = "binary", path = path }
+end
 
 local clash_secret = uci:get("singbox", "main", "clash_secret")
 if not clash_secret or clash_secret == "" then
-    local sf = io.open("/var/run/singbox_clash.sec", "r")
-    if sf then clash_secret = sf:read("*a"):gsub("%s+",""); sf:close() end
+    clash_secret = C.clash_secret()
 end
-if not clash_secret or clash_secret == "" then
+if clash_secret == "" then
     local f = io.popen("head -c 18 /dev/urandom | base64 | tr -d '/+=\\n' | head -c 24")
-    clash_secret = f and f:read("*a"):gsub("%s+", "") or ("sb-" .. tostring(os.time()))
+    clash_secret = f and f:read("*a"):gsub("%s+", "") or ""
     if f then f:close() end
+    if clash_secret == "" then clash_secret = "sb-" .. tostring(os.time()) end
     uci:set("singbox", "main", "clash_secret", clash_secret)
     uci:commit("singbox")
     local sf = io.open("/var/run/singbox_clash.sec", "w")
@@ -28,7 +42,7 @@ if not clash_secret or clash_secret == "" then
 end
 
 local sb = {
-    log      = { level = "info" },
+    log      = { level = "info" },   -- main.log_level overrides it just below
     inbounds = { {
         type = "tproxy", tag = "tproxy-in", listen = "::",
         listen_port = 7893,
@@ -47,39 +61,39 @@ local sb = {
         servers = {},
         rules = {},
         final = "dns-local",
-        -- A-records only: nft routing (init_routing) treats IPv4 as primary,
-        -- IPv6 rules are best-effort ("|| true") and not guaranteed on every
-        -- target — an AAAA answer could silently route a connection around
-        -- tproxy/tproxy6. ipv4_only removes this whole class of leak.
+        -- A-records only: IPv6 from the LAN is rejected by the init script, so an AAAA answer would
+        -- only give clients an address they cannot use
         strategy = "ipv4_only"
     },
     experimental = { clash_api = { external_controller = "0.0.0.0:9090", secret = clash_secret } }
 }
 
+-- Optional lx features (DNS group, urltest mode, VLESS encryption). Each one registers an
+-- undo step: if `sing-box check` refuses the config (an older core), the compiler drops
+-- them all and checks once more instead of leaving the previous config in place.
+local optional_undo = {}
+
+do
+    local lvl = uci:get("singbox", "main", "log_level")
+    if lvl and validate.LOG_LEVELS[lvl] then sb.log.level = lvl end
+end
+
 local enabled = uci:get("singbox", "main", "enabled") or "0"
 if enabled ~= "1" then os.exit(0) end
 
-local route_mode = uci:get("singbox", "main", "route_mode") or "3"
--- QUIC (UDP/443) blocked by default: some Android clients prefer QUIC-first
--- and stall/hang rather than falling back cleanly to TCP when QUIC works
--- poorly over the tunnel, even with packet_encoding=xudp on the outbound
--- (see build_outbound below). Rejecting it (not dropping) pushes those
--- clients to fall back to HTTP/2 over TCP immediately instead of hanging.
-local block_quic = uci:get("singbox", "main", "block_quic") or "1"
-if block_quic ~= "0" then block_quic = "1" end
+local route_mode = uci:get("singbox", "main", "route_mode") or "2"
 local rule_set_seen = {}
-local custom_dns = uci:get("singbox", "main", "custom_dns") or "https://dns.cloudflare.com/dns-query"
-local local_dns  = uci:get("singbox", "main", "local_dns")  or "tcp://1.1.1.1"
--- direct by default: both local_dns and custom_dns now default to Cloudflare
--- (1.1.1.1 / DoH on the same network), so the upstream DoH endpoint is far
--- less likely to be singled out and blocked than a niche resolver would be —
--- the risk that made "proxy" the safer-but-slower default no longer applies
--- to the out-of-the-box config. Still overridable per-install: set
--- dns_remote_detour=proxy if your provider does block Cloudflare's DoH.
+-- Defaults: a group of three resolvers (comma separated, see validate.dns_list).
+local DEFAULT_UPSTREAM_DNS = "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, https://94.140.15.15/dns-query"
+local DEFAULT_LOCAL_DNS    = "tcp://1.1.1.1, tcp://8.8.8.8, tcp://94.140.14.14"
+local custom_dns = uci:get("singbox", "main", "custom_dns") or DEFAULT_UPSTREAM_DNS
+local local_dns  = uci:get("singbox", "main", "local_dns")  or DEFAULT_LOCAL_DNS
+-- "direct" by default (the default DoH servers are mainstream anycast addresses); "proxy" for providers
+-- that block them
 local dns_remote_detour = uci:get("singbox", "main", "dns_remote_detour") or "direct"
 if dns_remote_detour ~= "proxy" then dns_remote_detour = "direct" end
-if custom_dns == "" then custom_dns = "https://dns.cloudflare.com/dns-query" end
-if local_dns  == "" then local_dns  = "tcp://1.1.1.1" end
+if custom_dns == "" then custom_dns = DEFAULT_UPSTREAM_DNS end
+if local_dns  == "" then local_dns  = DEFAULT_LOCAL_DNS end
 
 -- Modes 1 and 2: final=proxy; mode 3: final=direct
 if route_mode == "1" or route_mode == "2" then
@@ -91,45 +105,35 @@ else
 end
 sb.route.default_domain_resolver = "dns-local"
 
--- Known public resolvers: bare IP → correct SNI/Host for their TLS cert.
--- Only needed if the user manually enters tls://<IP>/https://<IP> as
--- custom_dns/local_dns (no such preset in the UI anymore, see 0.10.5
--- CHANGELOG) — without an SNI override, tls://77.88.8.8 fails certificate
--- validation (the cert is issued for common.dot.dns.yandex.net, not the IP).
--- SNI values checked against provider docs (Yandex confirmed directly via
--- dns.yandex.com/ru; AdGuard/Cloudflare/Google are common knowledge).
+-- Known public resolvers: bare IP → the SNI/Host their TLS certificate is issued for (tls://77.88.8.8
+-- would otherwise fail certificate validation)
 local KNOWN_DNS_SNI = {
     ["77.88.8.8"]    = "common.dot.dns.yandex.net",
     ["94.140.14.14"] = "dns.adguard-dns.com",
+    ["94.140.15.15"] = "dns.adguard-dns.com",
     ["1.1.1.1"]      = "cloudflare-dns.com",
     ["8.8.8.8"]      = "dns.google",
 }
 
--- DNS server address → new sing-box 1.12+ format. Parsing (host/port/path,
--- bracketed IPv6) is delegated to validate.parse_dns_addr — the same parser
--- used when writing to UCI (rpcd), no need to duplicate it here.
--- If the UCI value is somehow malformed anyway (manual edit bypassing rpcd),
--- don't fail the whole config — fall back to the literal host; sing-box will
--- report it at startup if the result doesn't work.
--- "https://dns.cloudflare.com/dns-query" → { type="https", server="dns.cloudflare.com", path="/dns-query" }
--- "tls://host.example:8853"              → { type="tls", server="host.example", server_port=8853 }
+-- DNS server address → sing-box 1.12+ format, parsed by validate.parse_dns_addr (the parser rpcd uses).
+-- A value that is malformed anyway (UCI edited by hand) does not fail the whole config: it is used as a
+-- plain UDP host and sing-box reports it at startup.
+-- "https://1.1.1.1/dns-query" → { type="https", server="1.1.1.1", path="/dns-query" }
+-- "tls://host.example:8853"   → { type="tls", server="host.example", server_port=8853 }
 local function build_dns_server(tag, addr, detour, resolver_tag)
     local parsed, err = validate.parse_dns_addr(addr)
     if not parsed then
-        os.execute("logger -t singbox-compiler 'WARNING: DNS server address invalid, using as-is: " ..
-            tostring(addr) .. " (" .. tostring(err) .. ")'")
+        log_warn("DNS server address invalid, using as-is: " .. tostring(addr) .. " (" .. tostring(err) .. ")")
         parsed = { scheme = "udp", host = addr }
     end
 
     local obj = { type = parsed.scheme, tag = tag, server = parsed.host, detour = detour }
     if parsed.port then obj.server_port = parsed.port end
-    if parsed.path and (parsed.scheme == "https" or parsed.scheme == "h3" or parsed.scheme == "http3") then
-        obj.path = parsed.path
-    end
+    if parsed.path and parsed.scheme == "https" then obj.path = parsed.path end
     if resolver_tag then obj.domain_resolver = resolver_tag end
 
     local sni = KNOWN_DNS_SNI[parsed.host]
-    if sni and (parsed.scheme == "tls" or parsed.scheme == "https" or parsed.scheme == "quic") then
+    if sni and (parsed.scheme == "tls" or parsed.scheme == "https") then
         obj.tls = { enabled = true, server_name = sni }
         if parsed.scheme == "https" then obj.headers = { Host = sni } end
     end
@@ -137,24 +141,47 @@ local function build_dns_server(tag, addr, detour, resolver_tag)
     return obj
 end
 
-table.insert(sb.dns.servers, build_dns_server("dns-remote", custom_dns, dns_remote_detour, (dns_remote_detour == "proxy") and "dns-local" or nil))
-table.insert(sb.dns.servers, build_dns_server("dns-local",  local_dns,  "direct", nil))
+-- One address → a plain server under `tag`. Several (comma separated, up to 3) → members
+-- "<tag>-1..n" plus an lx `group` server under `tag` (mode "stable": stays on a working
+-- member, re-elects when it fails), so one dead resolver no longer kills resolution.
+local function add_dns(tag, addrs, detour, resolver_tag)
+    local list = validate.dns_list(addrs) or { addrs }
+    if #list == 1 then
+        table.insert(sb.dns.servers, build_dns_server(tag, list[1], detour, resolver_tag))
+        return
+    end
+    local objs, names = {}, {}
+    for i, a in ipairs(list) do
+        objs[i]  = build_dns_server(tag .. "-" .. i, a, detour, resolver_tag)
+        names[i] = tag .. "-" .. i
+        table.insert(sb.dns.servers, objs[i])
+    end
+    local group = { type = "group", tag = tag, servers = names, mode = "stable" }
+    table.insert(sb.dns.servers, group)
+    table.insert(optional_undo, function()
+        -- back to the first address only, under the original tag
+        local kept = {}
+        for _, srv in ipairs(sb.dns.servers) do
+            local drop = (srv == group)
+            for i = 2, #objs do if srv == objs[i] then drop = true end end
+            if not drop then kept[#kept + 1] = srv end
+        end
+        objs[1].tag = tag
+        sb.dns.servers = kept
+    end)
+end
 
--- Routing DNS through the node is more expensive (extra RTT into the tunnel) —
--- smooth out the first-resolve latency: serve a stale cache entry immediately,
--- refresh in the background. With direct this latency is small enough that
--- the added risk of a stale answer isn't worth it.
+add_dns("dns-remote", custom_dns, dns_remote_detour, (dns_remote_detour == "proxy") and "dns-local" or nil)
+add_dns("dns-local",  local_dns,  "direct", nil)
+
+-- DNS through the tunnel costs an extra RTT: serve a stale cache entry at once and refresh in the
+-- background (not worth the stale-answer risk with a direct upstream)
 if dns_remote_detour == "proxy" then
     sb.dns.optimistic = true
     sb.dns.independent_cache = true -- cache races with optimistic if this is off
 end
 
--- Gecko obfuscation for Hysteria2 appeared in sing-box 1.14.0. An unknown
--- version is not treated as a problem: `sing-box check` below has the last word.
-local function log_warn(msg)
-    msg = tostring(msg):gsub("[^%w _%.:,%-]", "?")
-    os.execute("logger -t singbox-compiler \"WARN: " .. msg .. "\"")
-end
+-- Core version checks: an unknown version is not treated as a problem, `sing-box check` below has the last word.
 local core_ver_line
 local function core_version_line()
     if core_ver_line == nil then
@@ -180,12 +207,9 @@ local function gecko_supported()
     return core_has_gecko
 end
 
--- AmneziaWG 3.x (header protection, padding, trailers, timings) arrived in
--- sing-box-lx 1.14.0-lx.32. On an older core `sing-box check` rejects the unknown
--- fields, and the pre-flight below would then refuse every config rebuild while a
--- 3.x node exists, so these fields are dropped (with a warning) instead. Version
--- strings look like "sing-box version 1.14.0-lx.35"; one that does not parse is not
--- treated as a problem, `sing-box check` has the last word.
+-- Gecko obfuscation (Hysteria2) needs sing-box 1.14.0+. AmneziaWG 3.x needs sing-box-lx 1.14.0-lx.32+:
+-- an older core makes `sing-box check` reject the unknown fields, so they are dropped with a warning.
+-- Version strings look like "sing-box version 1.14.0-lx.35".
 local core_has_awg3
 local function awg3_supported()
     if core_has_awg3 == nil then
@@ -221,21 +245,19 @@ local function build_outbound(s, tag)
 
     if s.type == "vless" then
         o.uuid = s.uuid
-        -- Without this, sing-box's VLESS outbound has UDP relay disabled by
-        -- default — QUIC (UDP/443) connections through this node simply
-        -- never establish. Clients that prefer QUIC-first and retry it
-        -- before falling back to TCP (notably YouTube on Android) see this
-        -- as slow-loading video rather than an outright failure. Requires
-        -- the remote server to support xudp (virtually all modern
-        -- Xray-core/sing-box nodes do); if it doesn't, switch to
-        -- "packetaddr" (IPv4-only, but this project already runs
-        -- dns.strategy=ipv4_only, so that's not a new restriction).
+        -- UDP relay is off in VLESS without a packet encoding; xudp needs server support (practically
+        -- every modern Xray/sing-box node has it), "packetaddr" is the fallback for those that do not
         o.packet_encoding = "xudp"
-        -- flow: sing-box accepts only "" or "xtls-rprx-vision". Xray panels
-        -- sometimes hand out "xtls-rprx-vision-udp443", which sing-box
-        -- rejects at startup ("unsupported flow") — map it to the base value.
+        -- sing-box accepts only "" or "xtls-rprx-vision"; Xray panels also hand out "...-udp443"
         local flow = (s.flow or ""):gsub("%-udp443$", "")
         if flow == "xtls-rprx-vision" then o.flow = flow end
+        -- Post-quantum layer inside VLESS (Xray "encryption"): a server that requires it
+        -- accepts the transport and then silently drops a plain VLESS client.
+        if s.encryption and s.encryption ~= "" and s.encryption ~= "none"
+           and validate.vless_encryption(s.encryption) then
+            o.encryption = s.encryption
+            table.insert(optional_undo, function() o.encryption = nil end)
+        end
         if s.security == "reality" then
             o.tls = {
                 enabled     = true,
@@ -247,9 +269,7 @@ local function build_outbound(s, tag)
             o.tls = { enabled = true, server_name = s.sni }
         end
 
-        -- type=tcp / type=raw in a share link means plain TCP, i.e. NO
-        -- transport block. sing-box has no "tcp" transport and refuses to
-        -- start with transport.type="tcp".
+        -- type=tcp / raw in a share link is plain TCP: no transport block (sing-box has no "tcp" transport)
         local transport = s.transport
         if transport == "tcp" or transport == "raw" then transport = "none" end
 
@@ -339,42 +359,24 @@ local function build_endpoint(s, tag)
             }
         }
     }
-    if type(s.local_address) == "table" then
-        e.address = {}
-        for _, addr in ipairs(s.local_address) do
-            if not addr:find("/") then
-                addr = addr .. (addr:find(":") and "/128" or "/32")
-            end
-            table.insert(e.address, addr)
-        end
-    else
-        e.address = {}
-        for addr in (s.local_address or ""):gmatch("[^,%s]+") do
-            if not addr:find("/") then
-                addr = addr .. (addr:find(":") and "/128" or "/32")
-            end
-            table.insert(e.address, addr)
-        end
+    -- local_address: a list or a comma/space separated string; a bare address gets a host mask
+    e.address = {}
+    local raw = type(s.local_address) == "table" and table.concat(s.local_address, ",") or (s.local_address or "")
+    for addr in raw:gmatch("[^,%s]+") do
+        if not addr:find("/") then addr = addr .. (addr:find(":") and "/128" or "/32") end
+        table.insert(e.address, addr)
     end
     -- WARP configs ship MTU=1280; sing-box's default (1408) can stall on them
     if tonumber(s.mtu) then e.mtu = tonumber(s.mtu) end
     if s.type == "amneziawg" then
-        local function pick(v)
-            local n = tonumber(v)
-            if n then return n end
-            return 0
-        end
+        local function pick(v) return tonumber(v) or 0 end
         local function pick_str(v)
             if type(v) == "string" and v ~= "" then return v end
             return nil
         end
-		-- Tried `e.detour = "direct"` to mark the endpoint's own handshake
-        -- traffic like build_outbound's "direct" (avoid tproxy loop-back),
-        -- but sing-box can't resolve "direct" as a detour for the
-        -- amneziawg/wireguard *endpoint* type and the node fails to start:
-        --   ERROR endpoint/wireguard[...]: outbound detour not found: direct
-        -- Left disabled on purpose — don't re-enable without re-testing.
-        -- e.detour = "direct"
+        -- No `detour = "direct"` here: sing-box cannot resolve it for a wireguard/amneziawg *endpoint*
+        -- ("outbound detour not found: direct") and the node fails to start. The endpoint carries
+        -- routing_mark instead.
         e.jc   = pick(s.jc)
         e.jmin = pick(s.jmin)
         e.jmax = pick(s.jmax)
@@ -451,40 +453,42 @@ local function build_endpoint(s, tag)
     return e
 end
 
-local proxy_tags = {}
+-- Node pools. proxy_tags = the general pool (proxy, proxy-auto, Watchdog); dedicated_tags = nodes
+-- flagged "dedicated": excluded from the general pool, they carry only the rules whose outbound is
+-- "dedicated" and form their own urltest group. all_tags = every node in creation order (probe).
+-- Outbounds are generated for both pools in one pass, so node numbering (node_N_/sub_N_) does not
+-- depend on the flag, and with no dedicated nodes the config is the same as before the feature.
+local proxy_tags, dedicated_tags, all_tags = {}, {}, {}
 local node_count = 0
 
-uci:foreach("singbox", "node", function(s)
-    if not (s.tag and s.type and s.server) then return end
-    if s.enabled == "0" then return end
+-- One node (a UCI section or a subscription entry): WireGuard-family nodes are endpoints, the rest are
+-- outbounds. `prefix` is "node_" / "sub_"; the counter is shared, so numbering does not depend on the source.
+local function add_node(prefix, s, is_dedicated)
     node_count = node_count + 1
-    local t = "node_" .. node_count .. "_" .. s.tag
+    local t = prefix .. node_count .. "_" .. s.tag
     if s.type == "amneziawg" or s.type == "wireguard" then
         table.insert(sb.endpoints, build_endpoint(s, t))
     else
         table.insert(sb.outbounds, build_outbound(s, t))
     end
-    table.insert(proxy_tags, t)
+    table.insert(all_tags, t)
+    table.insert(is_dedicated and dedicated_tags or proxy_tags, t)
+end
+
+uci:foreach("singbox", "node", function(s)
+    if not (s.tag and s.type and s.server) then return end
+    if s.enabled == "0" then return end
+    add_node("node_", s, s.dedicated == "1")
 end)
 
--- Subscription nodes switched off in the UI: "<subscription>|<tag>" entries of the list main.sub_disabled
-local sub_off = {}
-do
-    local raw = uci:get("singbox", "main", "sub_disabled")
-    if type(raw) == "table" then
-        for _, v in ipairs(raw) do sub_off[v] = true end
-    elseif type(raw) == "string" and raw ~= "" then
-        sub_off[raw] = true
-    end
-end
+-- Subscription nodes switched off in the UI: "<subscription>|<tag>" entries of the list main.sub_disabled;
+-- flagged "dedicated": the same format in main.sub_dedicated
+local sub_off = C.uci_set_of(uci, "sub_disabled")
+local sub_ded = C.uci_set_of(uci, "sub_dedicated")
 
 uci:foreach("singbox", "subscription", function(sub)
     local sec = sub[".name"]
-    local content
-    for _, path in ipairs({ "/var/run/singbox_sub_" .. sec .. ".json", SUB_CACHE_DIR .. "/" .. sec .. ".json" }) do
-        local f = io.open(path, "r")
-        if f then content = f:read("*a"); f:close(); break end
-    end
+    local content = C.sub_cache(sec)
     if not content then return end
 
     local nodes = json.parse(content)
@@ -492,194 +496,269 @@ uci:foreach("singbox", "subscription", function(sub)
 
     for _, s in ipairs(nodes) do
         if s.tag and s.type and s.server and not sub_off[sec .. "|" .. s.tag] then
-            node_count = node_count + 1
-            local t = "sub_" .. node_count .. "_" .. s.tag
-            if s.type == "amneziawg" or s.type == "wireguard" then
-                table.insert(sb.endpoints, build_endpoint(s, t))
-            else
-                table.insert(sb.outbounds, build_outbound(s, t))
-            end
-            table.insert(proxy_tags, t)
+            add_node("sub_", s, sub_ded[sec .. "|" .. s.tag] == true)
         end
     end
 end)
-if #proxy_tags == 0 then os.exit(1) end
+if #all_tags == 0 then os.exit(1) end
+
+-- Every node flagged dedicated and the general pool is empty: proxy / proxy-auto / Watchdog would
+-- have nothing to work with (and the final route points at proxy). Ignore the flag, keep running.
+if #proxy_tags == 0 then
+    log_warn("all nodes are marked dedicated, the flag is ignored and every node stays in the general pool")
+    for _, t in ipairs(dedicated_tags) do table.insert(proxy_tags, t) end
+    dedicated_tags = {}
+end
+
+-- Node probe (panel: the "Seen as" column). A loopback-only SOCKS inbound is routed to its own
+-- selector "probe" that lists every node. singbox-node-probe moves that selector through the Clash
+-- API (PUT /proxies/probe) and fetches the geo service through the inbound, so one node
+-- at a time can be tested without touching the "proxy" selector that carries the LAN traffic.
+-- Reached only from the router itself (127.0.0.1), never from the LAN.
+local PROBE_PORT = 57340
+do
+    local nodes = copy_list(all_tags)
+    table.insert(sb.inbounds, { type = "socks", tag = "probe-in", listen = "127.0.0.1", listen_port = PROBE_PORT })
+    table.insert(sb.outbounds, { type = "selector", tag = "probe", outbounds = nodes, default = nodes[1] })
+end
+
+-- Node selection: "least_test" (default, the fastest node), "failover" (hold the working node,
+-- probe only it) or "round_robin" (rotate over a small pool). The lx modes ignore `tolerance`.
+local node_mode = uci:get("singbox", "main", "node_mode") or "least_test"
+if node_mode ~= "failover" and node_mode ~= "round_robin" then node_mode = "least_test" end
+local watchdog_on = (uci:get("singbox", "main", "watchdog") ~= "0")   -- on by default
+
+-- urltest group over `members`, tuned by node_mode. https: a TLS handshake is several packets; a plain-HTTP
+-- 204 passes even on paths that shape or cut real traffic
+local function urltest_group(tag, members)
+    local g = {
+        type = "urltest", tag = tag, outbounds = copy_list(members),
+        url = "https://cp.cloudflare.com/generate_204", interval = "1m", interrupt_exist_connections = false
+    }
+    if node_mode == "least_test" then
+        g.tolerance = 50
+    else
+        g.mode = node_mode
+        table.insert(optional_undo, function() g.mode = nil; g.tolerance = 50 end)
+    end
+    return g
+end
 
 if #proxy_tags > 1 then
+    -- With the watchdog on, the selector also lists every node so the watchdog can pin one
+    -- (Clash API PUT /proxies/proxy); otherwise it offers only the auto group, as before.
+    local sel = { "proxy-auto" }
+    if watchdog_on then
+        for _, t in ipairs(proxy_tags) do table.insert(sel, t) end
+    end
+    table.insert(sel, "direct")
     table.insert(sb.outbounds, 1, {
-        type = "selector", tag = "proxy",
-        outbounds = { "proxy-auto", "direct" }, default = "proxy-auto"
+        type = "selector", tag = "proxy", outbounds = sel, default = "proxy-auto"
     })
-    table.insert(sb.outbounds, 2, {
-        type = "urltest", tag = "proxy-auto", outbounds = proxy_tags,
-        url = "http://cp.cloudflare.com/generate_204", interval = "1m", tolerance = 50, interrupt_exist_connections = false
-    })
+    table.insert(sb.outbounds, 2, urltest_group("proxy-auto", proxy_tags))
 else
-    local sel_tags = {}
-    for _, t in ipairs(proxy_tags) do table.insert(sel_tags, t) end
+    local sel_tags = copy_list(proxy_tags)
     table.insert(sel_tags, "direct")
     table.insert(sb.outbounds, 1, {
         type = "selector", tag = "proxy", outbounds = sel_tags, default = sel_tags[1]
     })
 end
 
+-- Group of the dedicated nodes: always urltest, even for a single node (urltest is what gives the
+-- node its ping / health history), with the same parameters as proxy-auto. Only rules with the
+-- "dedicated" outbound lead here; it is not a member of proxy and is not touched by the Watchdog.
+if #dedicated_tags > 0 then
+    table.insert(sb.outbounds, urltest_group("dedicated", dedicated_tags))
+end
+
 local rt_custom = {}
+local bt_undo_registered = false
 local rt_geo    = {}
 
 local dns_custom = {}
 local dns_geo    = {}
 
--- Priority 0: domain-specific DNS servers (dns_rule sections) — mode 3 only
-local dns_domain = {}
-if route_mode == "3" then
-    uci:foreach("singbox", "dns_rule", function(r)
-        if not (r.domain and r.domain ~= "" and r.server and r.server ~= "") then return end
-        local srv_tag = "dns-domain-" .. (r[".name"] or tostring(#dns_domain + 1))
-        local detour = (r.via_proxy == "1") and "proxy" or "direct"
-        table.insert(sb.dns.servers, build_dns_server(srv_tag, r.server, detour, (detour == "proxy") and "dns-local" or nil))
-        local dns_item = { server = srv_tag, domain_suffix = {} }
-        for d in r.domain:gmatch("[^, ]+") do table.insert(dns_item.domain_suffix, d) end
-        table.insert(dns_domain, dns_item)
-    end)
-end
+-- Priority 1: user routing matrix — all route modes (in 1 and 2 these are the exceptions to "everything via proxy")
+uci:foreach("singbox", "custom_rule", function(r)
+    local rule_item = {}
+    local dns_item  = {}
+    local has_cond  = false
 
--- Priority 1: user routing matrix
-if route_mode == "3" then
-    uci:foreach("singbox", "custom_rule", function(r)
-        local rule_item = {}
-        local dns_item  = {}
-        local has_cond  = false
-
-        if r.source and r.source ~= "" and not validate.ip_cidr_list(r.source) then
-            os.execute("logger -t singbox-compiler 'WARNING: custom_rule source invalid, skipping: " .. r.source .. "'")
+    -- Source: plain entries (IP, IP/mask) stay in one rule as source_ip_cidr; every entry with a port
+    -- becomes a rule of its own (different ports cannot be OR-ed inside one rule).
+    local src_plain, src_ported = {}, {}
+    if r.source and r.source ~= "" then
+        local list = validate.parse_source_list(r.source)
+        if not list then
+            log_warn("custom_rule source invalid, skipping: " .. r.source)
             return
         end
-        if r.ip and r.ip ~= "" and not validate.ip_cidr_list(r.ip) then
-            os.execute("logger -t singbox-compiler 'WARNING: custom_rule ip invalid, skipping: " .. r.ip .. "'")
-            return
+        for _, e in ipairs(list) do
+            if e.port then table.insert(src_ported, e) else table.insert(src_plain, e.addr) end
         end
-        if r.source and r.source ~= "" then
-            rule_item.source_ip_cidr = {}
-            for s in r.source:gmatch("[^, ]+") do table.insert(rule_item.source_ip_cidr, s) end
-            has_cond = true
-        end
-        if r.domain and r.domain ~= "" then
-            rule_item.domain_suffix = {}; dns_item.domain_suffix = {}
-            local rs_tags = {}
-            for d in r.domain:gmatch("[^, ]+") do
-                local cat = d:match("^geosite:([%w%-%_%.]+)$")
-                if cat then
-                    local rtag  = "geosite-x-" .. cat
-                    local rpath = "/etc/sing-box/rule-sets/geosite-" .. cat .. ".srs"
-                    local f = io.open(rpath, "r")
-                    if f then
-                        f:close()
-                        if not rule_set_seen[rtag] then
-                            rule_set_seen[rtag] = true
-                            table.insert(sb.route.rule_set, { tag = rtag, type = "local", format = "binary", path = rpath })
-                        end
-                        table.insert(rs_tags, rtag)
-                    else
-                        os.execute("logger -t singbox-compiler 'WARNING: geosite category \"" .. cat .. "\" file missing, skipping rule'")
+    end
+    if r.ip and r.ip ~= "" and not validate.ip_cidr_list(r.ip) then
+        log_warn("custom_rule ip invalid, skipping: " .. r.ip)
+        return
+    end
+    if #src_plain > 0 then
+        rule_item.source_ip_cidr = copy_list(src_plain)
+        has_cond = true
+    end
+    if #src_ported > 0 then has_cond = true end
+    if r.domain and r.domain ~= "" then
+        rule_item.domain_suffix = {}; dns_item.domain_suffix = {}
+        local rs_tags = {}
+        for d in r.domain:gmatch("[^, ]+") do
+            local cat = d:match("^geosite:([%w%-%_%.]+)$")
+            if cat then
+                local rtag  = "geosite-x-" .. cat
+                local rpath = "/etc/sing-box/rule-sets/geosite-" .. cat .. ".srs"
+                if C.file_exists(rpath) then
+                    if not rule_set_seen[rtag] then
+                        rule_set_seen[rtag] = true
+                        table.insert(sb.route.rule_set, local_rule_set(rtag, rpath))
                     end
+                    table.insert(rs_tags, rtag)
                 else
-                    table.insert(rule_item.domain_suffix, d)
-                    table.insert(dns_item.domain_suffix, d)
+                    log_warn("geosite category " .. cat .. " file missing, skipping rule")
+                end
+            else
+                table.insert(rule_item.domain_suffix, d)
+                table.insert(dns_item.domain_suffix, d)
+            end
+        end
+        if #rs_tags > 0 then
+            rule_item.rule_set = rs_tags
+            dns_item.rule_set = copy_list(rs_tags)      -- own copy for the DNS rule
+        end
+        if #rule_item.domain_suffix == 0 then rule_item.domain_suffix = nil end
+        if #dns_item.domain_suffix  == 0 then dns_item.domain_suffix  = nil end
+        if rule_item.domain_suffix or rule_item.rule_set then has_cond = true end
+    end
+    if r.ip and r.ip ~= "" then
+        rule_item.ip_cidr = {}
+        for i in r.ip:gmatch("[^, ]+") do table.insert(rule_item.ip_cidr, i) end
+        has_cond = true
+    end
+    if r.protocol == "bittorrent" then
+        -- route rules only (never a DNS rule); needs sniff, which is always on
+        rule_item.protocol = "bittorrent"
+        has_cond = true
+        if not bt_undo_registered then
+            bt_undo_registered = true
+            table.insert(optional_undo, function()
+                local kept, dropped = {}, 0
+                for _, rr in ipairs(sb.route.rules) do
+                    if rr.protocol == "bittorrent" then dropped = dropped + 1 else table.insert(kept, rr) end
+                end
+                sb.route.rules = kept
+                log_warn("core refused the BitTorrent condition, rules skipped: " .. dropped)
+            end)
+        end
+    end
+    if has_cond then
+        local is_reject = (r.outbound == "reject")
+        if is_reject then
+            -- REJECT: the connection is refused (RST / ICMP unreachable) instead of being sent to an outbound
+            rule_item.action, rule_item.method = "reject", "default"
+        else
+            rule_item.outbound = r.outbound or "direct"
+        end
+        -- "dedicated" with no dedicated nodes: no such outbound exists, a rule pointing at it would
+        -- make the config invalid. Skip the rule (and its DNS entry) and say so.
+        if not is_reject and rule_item.outbound == "dedicated" and #dedicated_tags == 0 then
+            log_warn("custom_rule with outbound dedicated skipped: no dedicated nodes")
+            return
+        end
+        if #src_ported == 0 or #src_plain > 0 then table.insert(rt_custom, rule_item) end
+        -- one extra rule per source entry with a port; arrays are copied (a table shared by two rules
+        -- would be serialised as null the second time)
+        for _, e in ipairs(src_ported) do
+            local c = {}
+            for k, v in pairs(rule_item) do
+                if k ~= "source_ip_cidr" then
+                    c[k] = (type(v) == "table") and copy_list(v) or v
                 end
             end
-            if #rs_tags > 0 then
-                rule_item.rule_set = rs_tags
-                -- IMPORTANT: dns_item must get an INDEPENDENT copy of the tags, not a
-                -- reference to the same rs_tags array. Otherwise rule_item.rule_set
-                -- and dns_item.rule_set point at the same Lua object, and
-                -- json.stringify writes null instead of the tag array the second
-                -- time it encounters an already-serialized table — the DNS rule
-                -- silently loses its condition.
-                local dns_rs_tags = {}
-                for _, t in ipairs(rs_tags) do table.insert(dns_rs_tags, t) end
-                dns_item.rule_set = dns_rs_tags
-            end
-            if #rule_item.domain_suffix == 0 then rule_item.domain_suffix = nil end
-            if #dns_item.domain_suffix  == 0 then dns_item.domain_suffix  = nil end
-            if rule_item.domain_suffix or rule_item.rule_set then has_cond = true end
+            if e.addr then c.source_ip_cidr = { e.addr } end
+            if e.port_to then c.source_port_range = { e.port .. ":" .. e.port_to } else c.source_port = { e.port } end
+            table.insert(rt_custom, c)
         end
-        if r.ip and r.ip ~= "" then
-            rule_item.ip_cidr = {}
-            for i in r.ip:gmatch("[^, ]+") do table.insert(rule_item.ip_cidr, i) end
-            has_cond = true
-        end
-        if has_cond then
-            rule_item.outbound = r.outbound or "direct"
-            table.insert(rt_custom, rule_item)
-            if dns_item.domain_suffix or dns_item.rule_set then
-                dns_item.server = (rule_item.outbound == "proxy") and "dns-remote" or "dns-local"
+        if is_reject then
+            -- Ads: the name is refused at the DNS level too, so the client does not even get an address.
+            -- Only for a rule that is purely about domains: with a source / IP / protocol condition the
+            -- DNS rule (which sees neither) would block those names for every client.
+            local pure_domain = (#src_plain == 0 and #src_ported == 0 and not rule_item.ip_cidr and not rule_item.protocol)
+            if pure_domain and (dns_item.domain_suffix or dns_item.rule_set) then
+                dns_item.action, dns_item.method = "reject", "default"
                 table.insert(dns_custom, dns_item)
             end
+        elseif dns_item.domain_suffix or dns_item.rule_set then
+            -- dedicated nodes are tunnel nodes like the general pool: their names resolve via dns-remote
+            dns_item.server = (rule_item.outbound == "proxy" or rule_item.outbound == "dedicated") and "dns-remote" or "dns-local"
+            table.insert(dns_custom, dns_item)
         end
-    end)
-end
+    end
+end)
 
 -- Priority 2: geo-blocked lists (depends on route_mode)
 if route_mode == "2" then
-    -- Mode 2: everything via proxy except RU → geosite-ru.srs → direct
-    local ru_path = "/etc/sing-box/geosite-ru.srs"
-    local f_ru = io.open(ru_path, "r")
-    if f_ru then
-        f_ru:close()
-        table.insert(sb.route.rule_set, { tag = "geosite-ru", type = "local", format = "binary", path = ru_path })
+    -- Mode 2: everything via proxy except RU → two base datasets, both → direct:
+    --   geosite-ru.srs (domains; also picks the local DNS) and geoip-ru.srs (addresses of the RU zone)
+    -- Each dataset is used when its file exists; a missing one is skipped with a warning.
+    local ru_path    = "/etc/sing-box/geosite-ru.srs"
+    local geoip_path = "/etc/sing-box/geoip-ru.srs"
+    if C.file_exists(ru_path) then
+        table.insert(sb.route.rule_set, local_rule_set("geosite-ru", ru_path))
         table.insert(rt_geo,  { rule_set = { "geosite-ru" }, outbound = "direct" })
         table.insert(dns_geo, { rule_set = { "geosite-ru" }, server   = "dns-local" })
     else
-        os.execute("logger -t singbox-compiler 'WARNING: geosite-ru.srs missing — mode 2 geo rules skipped'")
+        log_warn("geosite-ru.srs missing, mode 2 domain rules skipped")
+    end
+    if C.file_exists(geoip_path) then
+        table.insert(sb.route.rule_set, local_rule_set("geoip-ru", geoip_path))
+        table.insert(rt_geo, { rule_set = { "geoip-ru" }, outbound = "direct" })
+    else
+        log_warn("geoip-ru.srs missing, mode 2 address rules skipped (run update-rules.sh)")
     end
 elseif route_mode == "3" then
     -- Mode 3: bypass RKN blocking → ru-blocked + geoip-ru-blocked → proxy
     local ru_path    = "/etc/sing-box/ru-blocked.srs"
     local geoip_path = "/etc/sing-box/geoip-ru-blocked.srs"
-    local f_ru  = io.open(ru_path,    "r")
-    local f_geo = io.open(geoip_path, "r")
-    if f_ru and f_geo then
-        f_ru:close(); f_geo:close()
-        table.insert(sb.route.rule_set, { tag = "geosite-blocked", type = "local", format = "binary", path = ru_path    })
-        table.insert(sb.route.rule_set, { tag = "geoip-blocked",   type = "local", format = "binary", path = geoip_path })
+    if C.file_exists(ru_path) and C.file_exists(geoip_path) then
+        table.insert(sb.route.rule_set, local_rule_set("geosite-blocked", ru_path))
+        table.insert(sb.route.rule_set, local_rule_set("geoip-blocked", geoip_path))
         table.insert(rt_geo, { rule_set = { "geosite-blocked" }, outbound = "proxy" })
         table.insert(rt_geo, {
             type = "logical", mode = "and",
             rules = {
-                { protocol = { "tls", "http", "quic" }, invert = true },
+                { protocol = { "tls", "http" }, invert = true },
                 { rule_set = { "geoip-blocked" } }
             },
             outbound = "proxy"
         })
         table.insert(dns_geo, { rule_set = { "geosite-blocked" }, server = "dns-remote" })
     else
-        if f_ru  then f_ru:close()  end
-        if f_geo then f_geo:close() end
-        os.execute("logger -t singbox-compiler 'WARNING: SRS files missing — mode 3 geo rules skipped'")
+        log_warn("SRS files missing, mode 3 geo rules skipped")
     end
 end
 -- Mode 1: no geo-rules needed
 
 if #sb.route.rule_set == 0 then sb.route.rule_set = nil end
 
-sb.route.rules = { { action = "sniff" } }
-if block_quic == "1" then
-    -- method="default" (not "drop") — a clean reject lets the client's own
-    -- QUIC-then-fallback logic kick in immediately instead of waiting out a
-    -- timeout first.
-    table.insert(sb.route.rules, { protocol = "quic", action = "reject", method = "default" })
-end
+-- the probe inbound goes first: nothing below (QUIC reject, user rules, geo lists) may redirect it
+sb.route.rules = { { inbound = "probe-in", outbound = "probe" }, { action = "sniff" } }
+-- QUIC (UDP/443) is always rejected, not dropped: clients fall back to TCP at once instead of stalling
+table.insert(sb.route.rules, { protocol = "quic", action = "reject", method = "default" })
 table.insert(sb.route.rules, { protocol = "dns", action = "hijack-dns" })
--- update-rules.sh: if the direct download (port 57321) fails, the retry
--- goes out on the 57330-57334 range — this rule must come before any
--- generic routing decisions, or mode 3 (final=direct) would route it right
--- back where it just failed from.
+-- retries of update-rules.sh / the watchdog / rpcd go out from ports 57330-57334 and must use the node
+-- whatever the mode (in mode 3 the final route is direct)
 table.insert(sb.route.rules, { source_port_range = { "57330:57334" }, outbound = "proxy" })
 for _, r in ipairs(rt_custom) do table.insert(sb.route.rules, r) end
 for _, r in ipairs(rt_geo)    do table.insert(sb.route.rules, r) end
 
 sb.dns.rules = {}
-for _, r in ipairs(dns_domain) do table.insert(sb.dns.rules, r) end
 for _, r in ipairs(dns_custom) do table.insert(sb.dns.rules, r) end
 for _, r in ipairs(dns_geo)    do table.insert(sb.dns.rules, r) end
 
@@ -700,26 +779,39 @@ do
     end
 end
 
-local json_output = json.stringify(sb)
-if not json.parse(json_output) then
-    io.stderr:write("singbox-compiler: generated JSON is invalid, aborting\n")
-    os.exit(1)
-end
-local f = io.open(TMP_CONFIG, "w")
-if f then
-    f:write(json_output); f:close()
-    -- Pre-flight: never replace a working config with one the core refuses to
-    -- load. procd restarts sing-box on any change of RUN_CONFIG, so a bad file
-    -- means a dead core while the nft/tproxy rules still point at it.
-    local rc = 0
-    local bin = io.open("/usr/bin/sing-box", "r")
-    if bin then
-        bin:close()
-        rc = os.execute("ENABLE_DEPRECATED_LEGACY_DNS_SERVERS=true ENABLE_DEPRECATED_OUTBOUND_DNS_RULE_ITEM=true " ..
-            "ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true /usr/bin/sing-box check -c " .. TMP_CONFIG ..
-            " >/var/run/singbox_check.log 2>&1")
+local function write_tmp()
+    local json_output = json.stringify(sb)
+    if not json.parse(json_output) then
+        io.stderr:write("singbox-compiler: generated JSON is invalid, aborting\n")
+        os.exit(1)
     end
-    if rc ~= 0 and rc ~= true then
+    local f = io.open(TMP_CONFIG, "w")
+    if not f then return false end
+    f:write(json_output); f:close()
+    return true
+end
+
+-- Pre-flight: never replace a working config with one the core refuses to
+-- load. procd restarts sing-box on any change of RUN_CONFIG, so a bad file
+-- means a dead core while the nft/tproxy rules still point at it.
+local function core_accepts()
+    local bin = io.open("/usr/bin/sing-box", "r")
+    if not bin then return true end
+    bin:close()
+    local rc = os.execute("ENABLE_DEPRECATED_LEGACY_DNS_SERVERS=true ENABLE_DEPRECATED_OUTBOUND_DNS_RULE_ITEM=true " ..
+        "ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true /usr/bin/sing-box check -c " .. TMP_CONFIG ..
+        " >/var/run/singbox_check.log 2>&1")
+    return C.exec_ok(rc)
+end
+
+if write_tmp() then
+    local ok = core_accepts()
+    if not ok and #optional_undo > 0 then
+        log_warn("core refused the config, retrying without optional features (DNS group, selection mode, VLESS encryption, BitTorrent condition): is the core too old?")
+        for _, undo in ipairs(optional_undo) do undo() end
+        if write_tmp() then ok = core_accepts() end
+    end
+    if not ok then
         os.execute("logger -t singbox-compiler \"ERROR: sing-box rejected the generated config, keeping the previous one: $(head -n1 /var/run/singbox_check.log | sed 's/.\\[[0-9;]*m//g' | cut -c1-200)\"")
         os.remove(TMP_CONFIG)
         os.exit(1)

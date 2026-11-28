@@ -1,70 +1,436 @@
-name: Mirror sing-box-lx releases
+name: Build lean sing-box-lx
+
+# Builds Leadaxe/sing-box-lx from source with only the build tags singA actually uses, instead of
+# re-publishing the upstream archive (its router build carries tailscale, acme, lxd, openvpn, naive/cronet,
+# cloudflared, usbip... ~70 MB unpacked, which does not fit on the flash of a small router).
+#
+# The release keeps the contract of singbox-core-update / install.sh:
+#   tag  = the upstream tag + "-singa-lean" (v1.14.4-lx.36-singa-lean),
+#   asset = sing-box-<tag without v>-linux-arm64.tar.gz, a flat archive with the `sing-box` binary,
+#   SHA256SUMS next to it, "latest" = the newest build.
+# Both scripts read `tag_name` of releases/latest and derive from it the asset URL and the expected
+# `sing-box version` string, so the suffix is carried EVERYWHERE the same way: release tag, release name,
+# asset name and the version the binary reports (-X constant.Version). Nothing else knows about the suffix,
+# and the header of the panel shows it as part of the core version.
+#
+# An existing release is never deleted before the new one is published: assets are overwritten in place,
+# so `releases/latest` and the tag stay resolvable for singbox-core-update at every moment.
 
 on:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (empty = latest upstream release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild and replace the release even if this tag is already published'
+        type: boolean
+        default: false
+      upx:
+        description: 'Compress the binary with UPX (smaller on flash, but the whole image sits in RAM: +RSS)'
+        type: boolean
+        default: false
+
+env:
+  UPSTREAM: Leadaxe/sing-box-lx
+  SUFFIX: -singa-lean
+  # What singA needs, and why. Everything else of the upstream tag set is left out on purpose.
+  #   with_quic       hysteria2 (and QUIC based DNS)
+  #   with_utls       VLESS Reality / uTLS fingerprint
+  #   with_wireguard  wireguard endpoint
+  #   with_awg        AmneziaWG fields on that endpoint (lx)
+  #   with_xhttp      VLESS xhttp transport (lx)
+  #   with_gvisor     userspace stack: the compiler writes `system = false` for the wireguard endpoint
+  #   with_clash_api  the panel, Watchdog, node probe and core-update talk to the Clash API
+  #                   (node health, active node, selector pinning, /version)
+  #   badlinkname, tfogo_checklinkname0  linkname workarounds that quic-go / tfo-go need on Go 1.23+
+  # Dropped: tailscale, acme, lxd, ccm, ocm, cloudflared, usbip, openvpn, openconnect, trusttunnel,
+  # naive_outbound + purego (cronet), dhcp, lx_command, lx_chain, lx_idle_suspend, v2ray_api, grpc
+  # (the gRPC transport then runs on the built-in "lite" implementation; the check below covers it).
+  BUILD_TAGS: with_quic,with_utls,with_wireguard,with_awg,with_xhttp,with_gvisor,with_clash_api,badlinkname,tfogo_checklinkname0
+  # Guard against an accidental edit of BUILD_TAGS. NOTE: `sing-box version` prints the -tags value
+  # recorded by the Go toolchain, so these loops verify the flag, not the binary. The functional proof
+  # is the positive smoke config plus the negative checks at the end of "Verify the binary".
+  REQUIRED_TAGS: with_quic with_utls with_wireguard with_awg with_xhttp with_gvisor with_clash_api
+  FORBIDDEN_TAGS: with_tailscale with_acme with_lxd with_ccm with_ocm with_cloudflared with_usbip with_openvpn with_openconnect with_trusttunnel with_naive_outbound with_purego with_dhcp with_lx_command with_lx_chain with_lx_idle_suspend with_v2ray_api with_grpc
+
+# one run at a time: two runs would race on publishing the same release
+concurrency:
+  group: build-lean-core
+  cancel-in-progress: false
 
 jobs:
-  mirror:
-    runs-on: ubuntu-latest
+  build:
+    # Native arm64 runner (free for public repositories only): the verify steps run the built binary directly,
+    # no qemu. On a private repo use a larger arm64 runner, or build on x86_64 and run the binary under qemu-user.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
-      - name: Get latest upstream release
+      - name: Resolve upstream tag
         id: upstream
-        run: |
-          RELEASE=$(curl -s https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest)
-          TAG=$(echo "$RELEASE" | jq -r .tag_name)
-          BODY=$(echo "$RELEASE" | jq -r .body | head -c 500)
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "body<<EOF" >> $GITHUB_OUTPUT
-          echo "$BODY" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-      - name: Check if already mirrored
-        id: check
-        run: |
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.upstream.outputs.tag }})
-          if [ "$STATUS" = "200" ]; then
-            echo "exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "exists=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Download assets
-        if: steps.check.outputs.exists == 'false'
-        run: |
-          TAG="${{ steps.upstream.outputs.tag }}"
-          for ARCH in linux-arm64; do
-            ASSET="sing-box-${TAG#v}-${ARCH}.tar.gz"
-            echo "Downloading upstream asset: ${ASSET}"
-            curl -sfL "https://github.com/Leadaxe/sing-box-lx/releases/download/${TAG}/${ASSET}" \
-              -o "${ASSET}"
-          done
-
-      - name: Create mirrored release
-        if: steps.check.outputs.exists == 'false'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.upstream.outputs.tag }}
-          name: "sing-box-lx ${{ steps.upstream.outputs.tag }}"
-          body: |
-            Automated mirror of Leadaxe/sing-box-lx ${{ steps.upstream.outputs.tag }}
-            ${{ steps.upstream.outputs.body }}
-          files: "*.tar.gz"
-
-      - name: Prune older mirrored releases
-        if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          KEEP="${{ steps.upstream.outputs.tag }}"
-          gh release list --repo "${{ github.repository }}" --json tagName,name --jq \
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            TAG=$(curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${UPSTREAM}/releases/latest" | jq -r .tag_name)
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::Unexpected upstream tag: '${TAG}'"; exit 1 ;;
+          esac
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*) echo "::error::Unsafe characters in tag '${TAG}'"; exit 1 ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+          # what is built and published: tag v1.14.4-lx.36-singa-lean, version 1.14.4-lx.36-singa-lean
+          echo "btag=${TAG}${SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "bver=${TAG#v}${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      # Skip when the lean release of this upstream tag is already published. The tag carries the suffix, so a
+      # release of the old mirror workflow (the full upstream archive, bare tag) never matches: the first run
+      # builds the lean one and the prune step removes the old one.
+      - name: Check if already built
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.btag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          RESP=$(mktemp)
+          STATUS=$(curl -s -o "$RESP" -w "%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+          case "$STATUS" in
+            200|404) ;;
+            *) echo "::error::GitHub API answered HTTP ${STATUS} for the release lookup"; exit 1 ;;
+          esac
+          if [ "$STATUS" = "200" ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists, nothing to do"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "Building ${TAG} (existing release: HTTP ${STATUS}, force: ${FORCE:-false})"
+          fi
+
+      - name: Checkout upstream source
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.upstream.outputs.tag }}
+          path: src
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      # go.mod carries only the minimum (go 1.26.0); the fork pins the toolchain it actually builds with
+      # in go.version (go1.26.10). Track that file so the lean build gets the same security patches.
+      - name: Resolve Go toolchain
+        id: goversion
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ -s go.version ]; then
+            V=$(tr -d ' \t\r\n' < go.version); V="${V#go}"
+          else
+            V=$(awk '/^go /{print $2; exit}' go.mod)
+          fi
+          case "$V" in
+            [0-9]*.[0-9]*) ;;
+            *) echo "::error::Cannot resolve Go version: '${V}'"; exit 1 ;;
+          esac
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "Building with Go ${V}"
+
+      - name: Set up Go
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.goversion.outputs.version }}
+          cache-dependency-path: src/go.sum
+
+      - name: Build lean binary
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: arm64
+          VER: ${{ steps.upstream.outputs.bver }}
+        run: |
+          set -euo pipefail
+          go version
+          # the module path comes from go.mod: a fork that renamed it would otherwise silently lose the version stamp
+          MOD=$(go list -m)
+          echo "module: ${MOD}, version: ${VER}"
+          go build -trimpath -buildvcs=false -o ../sing-box \
+            -tags "${BUILD_TAGS}" \
+            -ldflags "-s -w -buildid= -checklinkname=0 -X '${MOD}/constant.Version=${VER}'" \
+            ./cmd/sing-box
+          cd ..
+          ls -l sing-box
+          readelf -h sing-box | grep -q 'AArch64' \
+            || { echo "::error::The binary is not arm64"; exit 1; }
+          if readelf -l sing-box | grep -q 'INTERP'; then
+            echo "::error::The binary is dynamically linked: CGO_ENABLED=0 did not take effect"; exit 1
+          fi
+
+      - name: Verify the binary
+        if: steps.check.outputs.build == 'true'
+        env:
+          VER: ${{ steps.upstream.outputs.bver }}
+        run: |
+          set -euo pipefail
+          RUN="./sing-box"
+          $RUN version | tee version.txt
+          # core-update compares this string with the tag: it must be exactly the tag without "v", suffix included
+          [ "$(head -1 version.txt)" = "sing-box version ${VER}" ] \
+            || { echo "::error::Version string does not match the tag: want 'sing-box version ${VER}', got '$(head -1 version.txt)'"; exit 1; }
+          # whole words of the output, so one tag cannot match as a substring of another
+          tr -c 'A-Za-z0-9_\n' '\n' < version.txt | grep -v '^$' > words.txt
+          for T in ${REQUIRED_TAGS}; do
+            grep -qxF "$T" words.txt || { echo "::error::Build tag ${T} is missing in the binary"; exit 1; }
+          done
+          for T in ${FORBIDDEN_TAGS}; do
+            if grep -qxF "$T" words.txt; then echo "::error::Unwanted tag ${T} is in the binary"; exit 1; fi
+          done
+          # The tag list only proves what was passed to `go build`: a tag the source does not know is ignored
+          # silently. This is the real check: a config of the shape the singA compiler writes (wireguard
+          # endpoint with the gVisor stack and AmneziaWG fields, hysteria2 salamander / gecko, VLESS Reality +
+          # xhttp / grpc, DNS group, urltest modes, reject rules, Clash API) must be accepted by `sing-box check`.
+          # No ENABLE_DEPRECATED_* here on purpose: the config must be valid as the compiler writes it today.
+          cat > check.json <<'JSON'
+          {
+            "log": { "level": "info" },
+            "inbounds": [
+              { "type": "tproxy", "tag": "tproxy-in", "listen": "::", "listen_port": 7893 },
+              { "type": "socks", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": 57340 }
+            ],
+            "dns": {
+              "servers": [
+                { "type": "tcp",   "tag": "dns-local",    "server": "1.1.1.1" },
+                { "type": "https", "tag": "dns-remote",   "server": "1.1.1.1" },
+                { "type": "https", "tag": "dns-grp-1",    "server": "8.8.8.8" },
+                { "type": "https", "tag": "dns-grp-2",    "server": "94.140.15.15" },
+                { "type": "group", "tag": "dns-grp", "servers": [ "dns-grp-1", "dns-grp-2" ], "mode": "stable" }
+              ],
+              "final": "dns-local", "strategy": "ipv4_only"
+            },
+            "endpoints": [ {
+              "type": "wireguard", "tag": "awg", "system": false, "routing_mark": 255,
+              "private_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+              "address": [ "10.8.0.2/32" ],
+              "jc": 4, "jmin": 40, "jmax": 70, "s1": 15, "s2": 23, "h1": "1-100000", "h2": "100001-200000",
+              "peers": [ { "address": "192.0.2.1", "port": 51820,
+                           "public_key": "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+                           "allowed_ips": [ "0.0.0.0/0" ] } ]
+            } ],
+            "outbounds": [
+              { "type": "direct", "tag": "direct", "routing_mark": 255 },
+              { "type": "hysteria2", "tag": "hy2", "server": "192.0.2.2", "server_port": 443, "password": "x",
+                "obfs": { "type": "salamander", "password": "y" }, "tls": { "enabled": true, "server_name": "example.com" } },
+              { "type": "hysteria2", "tag": "hy2-gecko", "server": "192.0.2.4", "server_port": 443, "password": "x",
+                "obfs": { "type": "gecko", "password": "y", "min_packet_size": 512, "max_packet_size": 1200 },
+                "tls": { "enabled": true, "server_name": "example.com" } },
+              { "type": "vless", "tag": "vl", "server": "192.0.2.3", "server_port": 443,
+                "uuid": "00000000-0000-4000-8000-000000000000", "packet_encoding": "xudp",
+                "tls": { "enabled": true, "server_name": "example.com",
+                         "reality": { "enabled": true, "public_key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0", "short_id": "0123abcd" },
+                         "utls": { "enabled": true, "fingerprint": "chrome" } },
+                "transport": { "type": "xhttp", "path": "/x", "host": "example.com", "mode": "auto", "x_padding_bytes": "100-1000" } },
+              { "type": "vless", "tag": "vl-grpc", "server": "192.0.2.5", "server_port": 443,
+                "uuid": "00000000-0000-4000-8000-000000000000",
+                "tls": { "enabled": true, "server_name": "example.com" },
+                "transport": { "type": "grpc", "service_name": "svc" } },
+              { "type": "urltest", "tag": "proxy-auto", "outbounds": [ "hy2", "hy2-gecko", "vl", "vl-grpc", "awg" ],
+                "url": "https://cp.cloudflare.com/generate_204", "interval": "1m", "interrupt_exist_connections": false, "tolerance": 50 },
+              { "type": "urltest", "tag": "dedicated", "outbounds": [ "hy2", "vl" ],
+                "url": "https://cp.cloudflare.com/generate_204", "interval": "1m", "interrupt_exist_connections": false, "mode": "failover" },
+              { "type": "selector", "tag": "proxy", "outbounds": [ "proxy-auto", "hy2", "hy2-gecko", "vl", "vl-grpc", "awg", "direct" ], "default": "proxy-auto" },
+              { "type": "selector", "tag": "probe", "outbounds": [ "hy2", "vl", "awg" ], "default": "hy2" }
+            ],
+            "route": {
+              "default_domain_resolver": { "server": "dns-local" },
+              "rules": [
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "inbound": [ "probe-in" ], "action": "route", "outbound": "probe" },
+                { "protocol": "bittorrent", "action": "route", "outbound": "direct" },
+                { "domain_suffix": [ "ads.example.com" ], "action": "reject", "method": "default" },
+                { "protocol": "quic", "action": "reject", "method": "default" },
+                { "domain_suffix": [ "ded.example.com" ], "action": "route", "outbound": "dedicated" }
+              ],
+              "final": "proxy", "auto_detect_interface": true
+            },
+            "experimental": { "clash_api": { "external_controller": "127.0.0.1:9090", "secret": "x" } }
+          }
+          JSON
+          $RUN check -c check.json
+          # Negative checks: this is what actually proves the tags took effect. Both features are gated in
+          # the source (include/tailscale.go -> with_tailscale, include/dhcp.go -> with_dhcp), so a lean
+          # binary must refuse them. Acceptance means the feature leaked back in.
+          cat > neg-tailscale.json <<'JSON'
+          {
+            "endpoints": [ { "type": "tailscale", "tag": "ts" } ],
+            "outbounds": [ { "type": "direct", "tag": "direct" } ]
+          }
+          JSON
+          cat > neg-dhcp.json <<'JSON'
+          {
+            "dns": { "servers": [ { "type": "dhcp", "tag": "dhcp-dns" } ] },
+            "outbounds": [ { "type": "direct", "tag": "direct" } ]
+          }
+          JSON
+          for NEG in tailscale dhcp; do
+            if $RUN check -c "neg-${NEG}.json" > "neg-${NEG}.log" 2>&1; then
+              echo "::error::Dropped feature '${NEG}' is still available: the lean build is not lean"; exit 1
+            fi
+            grep -qiE 'unknown|unsupported|not registered|invalid|not included in this build' "neg-${NEG}.log" \
+              || echo "::warning::'${NEG}' was refused for an unexpected reason: $(tail -n 1 "neg-${NEG}.log")"
+          done
+          # Runtime smoke: the core starts, serves the Clash API (the panel, Watchdog, probe and core-update
+          # depend on it) and reports the full version string, suffix included.
+          cat > smoke.json <<'JSON'
+          {
+            "log": { "level": "error" },
+            "outbounds": [ { "type": "direct", "tag": "direct" } ],
+            "experimental": { "clash_api": { "external_controller": "127.0.0.1:9099", "secret": "smoke" } }
+          }
+          JSON
+          $RUN run -c smoke.json > smoke.log 2>&1 &
+          SB_PID=$!
+          UP=0
+          for N in $(seq 1 20); do
+            if curl -fsS -H "Authorization: Bearer smoke" http://127.0.0.1:9099/version > smoke-version.json 2>/dev/null; then UP=1; break; fi
+            kill -0 "${SB_PID}" 2>/dev/null || break
+            sleep 1
+          done
+          kill "${SB_PID}" 2>/dev/null || true
+          wait "${SB_PID}" 2>/dev/null || true
+          [ "${UP}" = "1" ] || { cat smoke.log; echo "::error::The core did not come up with the Clash API"; exit 1; }
+          grep -qF "${VER}" smoke-version.json \
+            || { cat smoke-version.json; echo "::error::The Clash API does not report version ${VER}"; exit 1; }
+          echo "verify: OK"
+
+      # After the verification, never before: the checks above must run on the plain build, and the packed
+      # image is re-checked right here (version string) because it is the one that is shipped.
+      - name: Compress with UPX (optional)
+        if: steps.check.outputs.build == 'true' && github.event.inputs.upx == 'true'
+        env:
+          VER: ${{ steps.upstream.outputs.bver }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq upx-ucl
+          upx --best --lzma sing-box
+          ls -l sing-box
+          # the packed image must still start and report the same version
+          [ "$(./sing-box version | head -1)" = "sing-box version ${VER}" ] \
+            || { echo "::error::UPX-packed binary does not run correctly"; exit 1; }
+
+      - name: Package
+        id: pack
+        if: steps.check.outputs.build == 'true'
+        env:
+          VER: ${{ steps.upstream.outputs.bver }}
+        run: |
+          set -euo pipefail
+          ASSET="sing-box-${VER}-linux-arm64.tar.gz"
+          mkdir -p dist
+          chmod 755 sing-box
+          # a flat archive: singbox-core-update and install.sh look for a member named sing-box
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/${ASSET}" sing-box
+          [ "$(tar -tzf "dist/${ASSET}")" = "sing-box" ] || { echo "::error::Unexpected archive layout"; exit 1; }
+          [ "$(stat -c %s "dist/${ASSET}")" -gt 1048576 ] || { echo "::error::Archive is smaller than 1 MiB: core-update would reject it"; exit 1; }
+          (cd dist && sha256sum "${ASSET}" > SHA256SUMS)
+          SIZE=$(stat -c %s sing-box)
+          echo "size_mb=$(awk -v s="${SIZE}" 'BEGIN { printf "%.1f", s / 1048576 }')" >> "$GITHUB_OUTPUT"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          ls -l dist
+          cat dist/SHA256SUMS
+          {
+            echo "tags<<EOF"
+            echo "${BUILD_TAGS}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # Publishes over the existing release: same tag, assets overwritten, body refreshed, latest re-pointed.
+      # Nothing is deleted first, so a failure here leaves the previous working core in place.
+      - name: Create or update release
+        if: steps.check.outputs.build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ steps.upstream.outputs.btag }}"
+          name: "sing-box-lx ${{ steps.upstream.outputs.btag }}"
+          make_latest: true
+          overwrite_files: true
+          body: |
+            Lean build of [Leadaxe/sing-box-lx ${{ steps.upstream.outputs.tag }}](https://github.com/Leadaxe/sing-box-lx/releases/tag/${{ steps.upstream.outputs.tag }}) for singA (linux-arm64, static, CGO off).
+            Unpacked binary: ~${{ steps.pack.outputs.size_mb }} MB.
+            Build tags: `${{ steps.pack.outputs.tags }}`
+            Left out compared to upstream: tailscale, acme, lxd, ccm/ocm, cloudflared, usbip, openvpn, openconnect, trusttunnel, naive (cronet), dhcp, lx_command, lx_chain, lx_idle_suspend, v2ray_api, grpc (the gRPC transport runs on the built-in lite implementation). Clash API stays (the panel needs it).
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      # The contract of singbox-core-update / install.sh, checked on what GitHub actually serves: `latest`
+      # must resolve to exactly the tag just published (v + digits, [0-9A-Za-z._-] only: the same tests the
+      # scripts apply) and carry the archive and SHA256SUMS. Runs BEFORE the prune: older releases are
+      # removed only after the new one is proven to be what routers will find. (`latest` can lag a few
+      # seconds behind the publish, hence the retries.)
+      - name: Verify the published release
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.btag }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+        run: |
+          set -euo pipefail
+          for N in 1 2 3 4 5 6; do
+            curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" > latest.json
+            [ "$(jq -r .tag_name latest.json)" = "${TAG}" ] && break
+            echo "releases/latest is '$(jq -r .tag_name latest.json)', waiting for '${TAG}' (${N}/6)"
+            sleep 10
+          done
+          LATEST=$(jq -r .tag_name latest.json)
+          [ "${LATEST}" = "${TAG}" ] || { echo "::error::releases/latest points to '${LATEST}', not to '${TAG}': routers would not find the new core"; exit 1; }
+          case "${LATEST}" in
+            v[0-9]*) ;;
+            *) echo "::error::Tag '${LATEST}' is not accepted by singbox-core-update / install.sh"; exit 1 ;;
+          esac
+          case "${LATEST}" in
+            *[!0-9A-Za-z._-]*) echo "::error::Tag '${LATEST}' contains characters that singbox-core-update / install.sh refuse"; exit 1 ;;
+          esac
+          jq -e --arg a "${ASSET}" '[.assets[] | select(.name == $a and .state == "uploaded" and .size > 1048576)] | length == 1' latest.json >/dev/null \
+            || { echo "::error::Asset ${ASSET} is missing in the release or too small"; exit 1; }
+          jq -e '[.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded")] | length == 1' latest.json >/dev/null \
+            || { echo "::error::SHA256SUMS is missing in the release"; exit 1; }
+          echo "verify release: OK (${LATEST}, ${ASSET})"
+
+      - name: Prune older releases
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.upstream.outputs.btag }}
+        run: |
+          set -euo pipefail
+          [ -n "${KEEP}" ] || { echo "::error::KEEP is empty, refusing to prune"; exit 1; }
+          gh release list --repo "${GITHUB_REPOSITORY}" --limit 200 --json tagName,name --jq \
             '.[] | select(.name | startswith("sing-box-lx ")) | select(.tagName != "'"$KEEP"'") | .tagName' \
           | while read -r OLD_TAG; do
-              echo "Removing superseded mirror: ${OLD_TAG}"
-              gh release delete "${OLD_TAG}" --repo "${{ github.repository }}" --yes --cleanup-tag \
+              [ -n "${OLD_TAG}" ] || continue
+              echo "Removing superseded build: ${OLD_TAG}"
+              gh release delete "${OLD_TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag \
                 || echo "::warning::Failed to delete release/tag ${OLD_TAG} (the tag may already be gone)"
             done

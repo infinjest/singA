@@ -2,7 +2,7 @@
 # /etc/sing-box/update-rules.sh
 # Updates the routing rule databases.
 # Behavior is driven by singbox.main.route_mode:
-#   Mode 2 → geosite-ru.srs (MetaCubeX), remove mode-3 files
+#   Mode 2 → geosite-ru.srs + geoip-ru.srs (runetfreedom), remove mode-3 files
 #   Mode 3 → ru-blocked.srs + geoip-ru-blocked.srs (runetfreedom), remove mode-2 files
 #   Mode 1 → no SRS needed, remove all
 #
@@ -16,30 +16,50 @@
 # "reload sing-box if running" step. Used by compiler-test.sh, which calls
 # this script per route_mode purely to get fresh SRS files for `sing-box
 # check` — it must NOT push its temporary dummy-node/route_mode UCI state
-# into the actually-running service via a real reload (see CHANGELOG).
+# into the actually-running service via a real reload.
+#
+# Output: one "[rules] ..." line per step, the same style for every mode (no URLs: they are above).
 NO_RELOAD=0
 [ "$1" = "--no-reload" ] && NO_RELOAD=1
+
+say() { echo "[rules] $*"; }
 
 SING_BOX_DIR="/etc/sing-box"
 # Mode 3 files (runetfreedom)
 MODE3_FILES="ru-blocked.srs geoip-ru-blocked.srs"
 MODE3_ZIP_URL="https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/sing-box.zip"
-# Mode 2 file (MetaCubeX geosite:ru).
-# IMPORTANT: the file in the repo is named category-ru.srs, not ru.srs —
-# "ru.srs" returns a 404 (a github page, not the file itself), which used to
-# make curl fail with -f (exit 22), or silently save garbage over the working
-# file without -f.
-MODE2_FILE="geosite-ru.srs"
-MODE2_URL="https://github.com/MetaCubeX/meta-rules-dat/raw/sing/geo/geosite/category-ru.srs"
+# Mode 2 files: two base datasets of the "RU zone" (both from runetfreedom, per-file URLs on the
+# "release" branch: the same files that are inside sing-box.zip, without downloading ~30 MB for them).
+#   geosite-ru.srs  <- geosite-category-ru.srs  (domains)
+#   geoip-ru.srs    <- geoip-ru.srs             (addresses; catches RU hosts whose domain is in no list)
+# There is no fallback source: a file that cannot be fetched or fails the check is left as it was.
+MODE2_GEOSITE_FILE="geosite-ru.srs"
+MODE2_GEOSITE_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-ru.srs"
+MODE2_GEOIP_FILE="geoip-ru.srs"
+MODE2_GEOIP_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geoip/geoip-ru.srs"
+MODE2_FILES="$MODE2_GEOSITE_FILE $MODE2_GEOIP_FILE"
 
 TMP_ZIP="/tmp/sb-rules.$$.zip"
 TMP_DIR="/tmp/sb-rules.$$"
 TMP_SRS="/tmp/sb-rules.$$.srs"
-trap "rm -rf '$TMP_ZIP' '$TMP_DIR' '$TMP_SRS'" EXIT
+# Panel (the refresh button next to the database date): a pid lock while this runs and a
+# state file (ok / error) written on exit, whatever the exit path was. rpcd writes
+# "state=running" before it starts the script.
+RULES_LOCK="/var/run/singbox-rules.lock"
+RULES_STATE="/var/run/singbox-rules.state"
+echo "$$" > "$RULES_LOCK" 2>/dev/null
+cleanup() {
+    rc=$?
+    rm -rf "$TMP_ZIP" "$TMP_DIR" "$TMP_SRS"
+    rm -f "$RULES_LOCK"
+    if [ "$rc" = "0" ]; then st=ok; else st=error; fi
+    printf 'state=%s\nts=%s\n' "$st" "$(date +%s)" > "$RULES_STATE" 2>/dev/null
+}
+trap cleanup EXIT
 
 mkdir -p "$SING_BOX_DIR"
-ROUTE_MODE=$(uci -q get singbox.main.route_mode 2>/dev/null || echo "3")
-echo "route_mode=${ROUTE_MODE}"
+ROUTE_MODE=$(uci -q get singbox.main.route_mode 2>/dev/null || echo "2")
+say "route_mode ${ROUTE_MODE}"
 
 # Validate an .srs file by its magic bytes ("SRS" at the start), not by size.
 # Legitimate geosite categories can be just a few KB (e.g. category-ru.srs
@@ -65,61 +85,56 @@ check_zip_valid() {
     return 0
 }
 
-# ── Mode 2: geosite:ru (everything via proxy except RU) ──────────────────────
+# Download $1 into $2 (at most $3 seconds): first directly (source ports 57321-57325 bypass
+# tproxy), then through the current proxy node (57330-57334).
+# raw.githubusercontent.com / github.com can themselves be flaky in RU directly (unrelated to
+# node health), hence the retry over the node.
+download() {
+    curl -fsL --local-port 57321-57325 --connect-timeout 15 --max-time "$3" "$1" -o "$2" && return 0
+    say "direct download failed, retrying through the proxy node"
+    curl -fsL --local-port 57330-57334 --connect-timeout 15 --max-time "$3" "$1" -o "$2"
+}
+
+fetch_srs() { download "$1" "$TMP_SRS" 60; }
+
+# ── Mode 2: everything via proxy except RU (default) ─────────────────────────
 if [ "$ROUTE_MODE" = "2" ]; then
     # Remove mode-3 files if they're still around
     for f in $MODE3_FILES; do
-        rm -f "${SING_BOX_DIR}/${f}" && echo "Removed: ${f}"
+        [ -f "${SING_BOX_DIR}/${f}" ] && rm -f "${SING_BOX_DIR}/${f}" && say "removed ${f}"
     done
 
-    echo "Downloading geosite-ru.srs (MetaCubeX)..."
-
-    MODE2_OK=0
-    MODE2_CURL_RC=0
-    if curl -fsL --local-port 57321-57325 --connect-timeout 15 --max-time 60 "$MODE2_URL" -o "$TMP_SRS"; then
-        MODE2_OK=1
-    else
-        MODE2_CURL_RC=$?
-        if curl -fsL --local-port 57330-57334 --connect-timeout 15 --max-time 60 "$MODE2_URL" -o "$TMP_SRS"; then
-            # raw.githubusercontent.com can itself be flaky in RU directly (unrelated
-            # to node health) — retry over the currently active proxy node, as before
-            echo "Direct download failed, succeeded via the current proxy node"
-            MODE2_OK=1
-        else
-            MODE2_CURL_RC=$?
-        fi
-    fi
-    if [ "$MODE2_OK" = "1" ]; then
-
-        if check_srs_valid "$TMP_SRS"; then
+    # Each file is fetched and checked on its own; one failing does not stop the other, and the
+    # exit code is non-zero if either failed (the panel shows "error", the old file stays in use).
+    MODE2_FAIL=0
+    fetch_mode2_file() {   # $1 = file name, $2 = url
+        if fetch_srs "$2" && check_srs_valid "$TMP_SRS"; then
             sz=$(wc -c < "$TMP_SRS")
-            mv "$TMP_SRS" "${SING_BOX_DIR}/${MODE2_FILE}"
-            echo "OK: ${MODE2_FILE} (${sz} bytes)"
+            mv "$TMP_SRS" "${SING_BOX_DIR}/${1}"
+            say "${1}: OK (${sz} bytes)"
         else
-            sz=$( [ -f "$TMP_SRS" ] && wc -c < "$TMP_SRS" || echo 0 )
-            echo "ERROR: downloaded ${MODE2_FILE} is not a valid SRS file (${sz} bytes, bad magic). Keeping previous file untouched."
-            exit 1
+            say "${1}: FAILED, the previous file is kept"
+            rm -f "$TMP_SRS"
+            MODE2_FAIL=1
         fi
-    else
-        echo "ERROR: download failed for $MODE2_URL (curl exit ${MODE2_CURL_RC}). Keeping previous file untouched."
+    }
+    fetch_mode2_file "$MODE2_GEOSITE_FILE" "$MODE2_GEOSITE_URL"
+    fetch_mode2_file "$MODE2_GEOIP_FILE"   "$MODE2_GEOIP_URL"
+    [ "$MODE2_FAIL" = "0" ] || exit 1
+
+# ── Mode 3: ru-blocked (bypass RKN blocking) ──────────────────────────────────
+elif [ "$ROUTE_MODE" = "3" ]; then
+    # Remove the mode-2 files if they're still around
+    for f in $MODE2_FILES; do
+        [ -f "${SING_BOX_DIR}/${f}" ] && rm -f "${SING_BOX_DIR}/${f}" && say "removed ${f}"
+    done
+
+    if ! download "$MODE3_ZIP_URL" "$TMP_ZIP" 180; then
+        say "sing-box.zip: FAILED to download, the previous files are kept"
         exit 1
     fi
-
-# ── Mode 3: ru-blocked (default, bypass RKN blocking) ─────────────────────────
-elif [ "$ROUTE_MODE" = "3" ]; then
-    # Remove the mode-2 file if it's still around
-    rm -f "${SING_BOX_DIR}/${MODE2_FILE}" && echo "Removed: ${MODE2_FILE}"
-
-    echo "Downloading sing-box.zip (runetfreedom)..."
-    if ! curl -fsL --local-port 57321-57325 --connect-timeout 15 --max-time 180 "$MODE3_ZIP_URL" -o "$TMP_ZIP"; then
-        echo "Direct download failed, retrying via the current proxy node..."
-        if ! curl -fsL --local-port 57330-57334 --connect-timeout 15 --max-time 180 "$MODE3_ZIP_URL" -o "$TMP_ZIP"; then
-            echo "ERROR: download failed for $MODE3_ZIP_URL. Keeping previous files untouched."
-            exit 1
-        fi
-    fi
     if ! check_zip_valid "$TMP_ZIP"; then
-        echo "ERROR: downloaded sing-box.zip looks invalid (bad magic). Keeping previous files untouched."
+        say "sing-box.zip: FAILED (not a zip file), the previous files are kept"
         exit 1
     fi
 
@@ -128,7 +143,7 @@ elif [ "$ROUTE_MODE" = "3" ]; then
         "rule-set-geosite/geosite-ru-blocked.srs" \
         "rule-set-geoip/geoip-ru-blocked.srs" \
         -d "$TMP_DIR"; then
-        echo "ERROR: unzip failed. Keeping previous files untouched."
+        say "sing-box.zip: FAILED to unpack, the previous files are kept"
         exit 1
     fi
 
@@ -139,24 +154,24 @@ elif [ "$ROUTE_MODE" = "3" ]; then
         mv "$NEW_GEOSITE" "${SING_BOX_DIR}/ru-blocked.srs"
         mv "$NEW_GEOIP"   "${SING_BOX_DIR}/geoip-ru-blocked.srs"
         for f in $MODE3_FILES; do
-            echo "OK: ${f} ($(wc -c < "${SING_BOX_DIR}/${f}") bytes)"
+            say "${f}: OK ($(wc -c < "${SING_BOX_DIR}/${f}") bytes)"
         done
     else
-        echo "ERROR: extracted SRS files are not valid (bad magic). Keeping previous files untouched."
+        say "sing-box.zip: FAILED (the files inside are not valid), the previous files are kept"
         exit 1
     fi
 
 # ── Mode 1 (and any other value): no SRS needed ───────────────────────────────
 else
-    echo "route_mode=${ROUTE_MODE}: no SRS files needed"
-    for f in $MODE3_FILES $MODE2_FILE; do
-        rm -f "${SING_BOX_DIR}/${f}" && echo "Removed: ${f}"
+    say "no rule databases needed in this mode"
+    for f in $MODE3_FILES $MODE2_FILES; do
+        [ -f "${SING_BOX_DIR}/${f}" ] && rm -f "${SING_BOX_DIR}/${f}" && say "removed ${f}"
     done
 fi
 
 # ── Reload sing-box if it's running ───────────────────────────────────────────
 if [ "$NO_RELOAD" != "1" ] && pidof sing-box > /dev/null 2>&1; then
-    echo "Reloading sing-box..."
+    say "reloading sing-box"
     /etc/init.d/sing-box reload
 fi
-echo "Done."
+say "done"

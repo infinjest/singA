@@ -9,11 +9,10 @@ DRY_RUN=0
 [ "$1" = "--dry-run" ] && DRY_RUN=1
 
 # ── REPOSITORY SETUP FOR AUTO-DOWNLOADING UTILITIES ───────────────────────────
-GITHUB_USER="infinjest"
-REPO_NAME="singA"
+SB_REPO="infinjest/singA"
 BRANCH="main"
-RAW_BASE="https://raw.githubusercontent.com/${GITHUB_USER}/${REPO_NAME}/${BRANCH}"
-SINGA_VERSION="0.10.9"
+RAW_BASE="https://raw.githubusercontent.com/${SB_REPO}/${BRANCH}"
+SINGA_VERSION="0.11.0"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 log() { echo "[singA] $*"; }
@@ -61,18 +60,15 @@ deploy_utility() {
 UNAME_M=$(uname -m)
 case "$UNAME_M" in
     aarch64|arm64) ARCH="linux-arm64" ;;
-    # x86_64/armv7 are not built here: .github/workflows/mirror-singbox.yml
-    # only mirrors linux-arm64 from upstream, so a TARBALL_URL for any other
-    # arch would 404 and fail this installer with a confusing "binary not
-    # found in archive" further down. Fail clearly here instead — see
-    # README "Поддерживаемое оборудование" for what's actually tested.
+    # only linux-arm64 is mirrored (.github/workflows/mirror-singbox.yml): another arch would 404 below
     *) die "Unsupported architecture: $UNAME_M — only arm64 is currently built/mirrored. Supported hardware: MT7981/arm64 (Netis NX31, Xiaomi AX3000T, etc.)" ;;
 esac
 
 log "Detected architecture: ${UNAME_M} -> Target build: ${ARCH}"
 
-SB_REPO="infinjest/singA"
 SING_BOX_DIR="/etc/sing-box"
+LIB_DIR="/usr/lib/singbox"
+PKG_LOG="${LIB_DIR}/installed-packages"     # packages added by this installer; uninstall --purge removes them
 RPCD_DIR="/usr/libexec/rpcd"
 ACL_DIR="/usr/share/rpcd/acl.d"
 WWW_DIR="/www/singbox"
@@ -85,26 +81,34 @@ SRC="${SCRIPT_DIR}/src"
 log "[1/8] Checking dependencies..."
 PKGS="curl ca-bundle kmod-nft-tproxy kmod-nft-socket lua luac libuci-lua libubus-lua unzip luci-lib-jsonc rpcd-mod-rpcsys uhttpd openssl-util coreutils-base64"
 
-if command -v apk >/dev/null 2>&1; then
-    log "       Detected 'apk' package manager (OpenWrt snapshot / Alpine Linux)"
-    run "apk update >/dev/null 2>&1 || true"
-    for pkg in $PKGS; do
-        if ! apk info -e "$pkg" >/dev/null 2>&1; then
-            log "       Installing ${pkg} via apk..."
-            run "apk add ${pkg} >/dev/null 2>&1" || \
-                echo "       WARNING: failed to install ${pkg}, continuing..."
-        fi
-    done
-elif command -v opkg >/dev/null 2>&1; then
-    log "       Detected 'opkg' package manager (Standard OpenWrt)"
-    run "opkg update >/dev/null 2>&1 || true"
-    for pkg in $PKGS; do
-        if ! opkg list-installed 2>/dev/null | grep -q "^${pkg} "; then
-            log "       Installing ${pkg} via opkg..."
-            run "opkg install ${pkg} >/dev/null 2>&1" || \
-                echo "       WARNING: failed to install ${pkg}, continuing..."
-        fi
-    done
+# installs one package if it is missing and records it (the uninstaller removes only what was added here)
+ensure_pkg() {
+    local mgr="$1" pkg="$2"
+    case "$mgr" in
+        apk)  apk info -e "$pkg" >/dev/null 2>&1 && return 0 ;;
+        opkg) opkg list-installed 2>/dev/null | grep -q "^${pkg} " && return 0 ;;
+    esac
+    log "       Installing ${pkg} via ${mgr}..."
+    if [ "$DRY_RUN" = "1" ]; then echo "        ~ ${mgr} install ${pkg}"; return 0; fi
+    local installed=1
+    case "$mgr" in
+        apk)  apk add "$pkg" >/dev/null 2>&1 && installed=0 ;;
+        opkg) opkg install "$pkg" >/dev/null 2>&1 && installed=0 ;;
+    esac
+    if [ "$installed" = "0" ]; then
+        mkdir -p "$LIB_DIR"
+        echo "$pkg" >> "$PKG_LOG"
+    else
+        echo "       WARNING: failed to install ${pkg}, continuing..."
+    fi
+}
+
+PKG_MGR=""
+if command -v apk >/dev/null 2>&1; then PKG_MGR="apk"; elif command -v opkg >/dev/null 2>&1; then PKG_MGR="opkg"; fi
+if [ -n "$PKG_MGR" ]; then
+    log "       Package manager: ${PKG_MGR}"
+    run "${PKG_MGR} update >/dev/null 2>&1 || true"
+    for pkg in $PKGS; do ensure_pkg "$PKG_MGR" "$pkg"; done
 else
     echo "       WARNING: No known package manager found (neither apk nor opkg). Skipping."
 fi
@@ -117,6 +121,11 @@ LATEST=$(curl -sL --max-time 15 \
     | grep '"tag_name"' | head -1 \
     | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
 [ -n "$LATEST" ] || die "Cannot reach GitHub API — check internet connection"
+# the tag ends up in a URL and in an eval'ed command below: accept only what singbox-core-update accepts
+case "$LATEST" in
+    v[0-9]*) case "$LATEST" in *[!0-9A-Za-z._-]*) die "Unexpected release tag: ${LATEST}" ;; esac ;;
+    *) die "Unexpected release tag: ${LATEST}" ;;
+esac
 log "       Version: ${LATEST}"
 
 if [ "$DRY_RUN" != "1" ]; then
@@ -128,15 +137,21 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 
 TARBALL_URL="https://github.com/${SB_REPO}/releases/download/${LATEST}/sing-box-${LATEST#v}-${ARCH}.tar.gz"
-run "curl -sL --max-time 120 '${TARBALL_URL}' -o /tmp/sb.tar.gz" || die "Download failed"
-run "tar -xzf /tmp/sb.tar.gz -C /tmp/ 2>/dev/null"
+SB_TMP="/tmp/singa-sb"
+run "rm -rf ${SB_TMP} && mkdir -p ${SB_TMP}"
+# a progress bar on a terminal (the download is the longest pause of the install); silent otherwise
+CURL_PROGRESS="-s"; [ -t 2 ] && CURL_PROGRESS="-#"
+log "       Downloading sing-box-${LATEST#v}-${ARCH}.tar.gz..."
+run "curl -fL ${CURL_PROGRESS} --max-time 300 '${TARBALL_URL}' -o ${SB_TMP}/sb.tar.gz" || die "Download failed: ${TARBALL_URL}"
+log "       Unpacking..."
+run "tar -xzf ${SB_TMP}/sb.tar.gz -C ${SB_TMP} 2>/dev/null"
 
 if [ "$DRY_RUN" != "1" ]; then
-    SB_BIN=$(find /tmp -name "sing-box" -type f 2>/dev/null | head -1)
+    SB_BIN=$(find "$SB_TMP" -name "sing-box" -type f 2>/dev/null | head -1)
     [ -n "$SB_BIN" ] || die "sing-box binary not found in archive"
     cp "$SB_BIN" /usr/bin/sing-box
     chmod 755 /usr/bin/sing-box
-    rm -rf /tmp/sb.tar.gz /tmp/sing-box-*/
+    rm -rf "$SB_TMP"
     ok "$(/usr/bin/sing-box version 2>/dev/null | head -1)"
 else
     ok "sing-box binary (dry-run)"
@@ -144,7 +159,7 @@ fi
 
 # ── 3. Create directory tree ──────────────────────────────────────────────────
 log "[3/8] Creating directories..."
-run "mkdir -p ${SING_BOX_DIR} ${WWW_DIR} /usr/lib/singbox ${RPCD_DIR}"
+run "mkdir -p ${SING_BOX_DIR} ${WWW_DIR} ${LIB_DIR} ${RPCD_DIR}"
 
 if [ "$DRY_RUN" != "1" ]; then
     rm -rf "${SING_BOX_DIR}/sub_cache"
@@ -173,92 +188,33 @@ fi
 deploy_utility "src/rpcd--singbox.lua"            "${RPCD_DIR}/singbox"              "755"
 deploy_utility "src/sbin--singbox-compiler.lua"   "/usr/sbin/singbox-compiler"       "755"
 deploy_utility "src/sbin--singbox-sub-updater.sh" "/usr/sbin/singbox-sub-updater"    "755"
+deploy_utility "src/sbin--singbox-watchdog.lua"    "/usr/sbin/singbox-watchdog"       "755"
+deploy_utility "src/sbin--singbox-core-update.sh"  "/usr/sbin/singbox-core-update"    "755"
+deploy_utility "src/sbin--singbox-node-probe.lua"  "/usr/sbin/singbox-node-probe"      "755"
 
-# ── singbox-logtail (inlined) ─────────────────────────────────────────────
-# Was a separate src/sbin--singbox-logtail.lua deployed via deploy_utility
-# like everything else above. Folded directly into install.sh instead — same
-# reasoning as the RPCD ACL and UCI defaults below: one fewer file to keep in
-# sync between here, GitHub, and a local checkout, and no separate raw-file
-# download path for it to silently fall out of.
-# Now runs as its own independent procd instance tailing `logread -f`,
-# decoupled from sing-box's own process — see initd--sing-box.sh's
-# start_service() for why (sing-box used to be piped through this script
-# directly, which meant procd only tracked the wrapping shell's PID; if the
-# shell died without the signal propagating to sing-box inside the pipe, it
-# could survive as an untracked orphan still routing traffic after "stop").
-# See the comments inside the heredoc below for the strip_ansi() fix itself
-# (0.10.5 shipped with a color-only pattern that let non-color escape
-# sequences through).
+# ── singbox-logtail (inlined: one file less to keep in sync) ─────────────────
+# Runs as its own procd instance ("sing-box-logtail" in the init script): `logread -f -e sing-box |
+# singbox-logtail` keeps the last 100 lines of sing-box's output in a tmpfs ring buffer that rpcd get_log
+# reads. Independent of the sing-box instance on purpose: a broken pipe here can only cost the log viewer.
 if [ "$DRY_RUN" != "1" ]; then
 cat > "/usr/sbin/singbox-logtail" << 'SINGBOX_LOGTAIL_LUA'
 #!/usr/bin/lua
--- Deployed inline from install.sh (see the "singbox-logtail" section there)
--- rather than as a separate src/sbin--singbox-logtail.lua — same reasoning
--- as the RPCD ACL / UCI defaults just below it in install.sh: one fewer file
--- to keep in sync, no separate GitHub raw-file fallback path for it to fall
--- out of. Installed as /usr/sbin/singbox-logtail.
---
--- Runs as its own procd instance ("sing-box-logtail" in initd--sing-box.sh),
--- independent of the "sing-box" instance:
---     logread -f -e sing-box | singbox-logtail
--- sing-box's own instance still writes to syslog via stdout/stderr=1
--- (unchanged); this just follows that same syslog stream, filtered to
--- sing-box's own tag, instead of sitting directly in sing-box's own stdout
--- pipe — deliberately, so that if this pipe ever loses a process to procd's
--- pipe/signal-propagation limits, the sing-box process itself (and thus
--- actual routing) is never affected, only the log viewer. See
--- initd--sing-box.sh for the far more important situation this replaced
--- (sing-box itself used to be the one wrapped in a pipe like this).
---
--- Keeps the last MAX_LINES lines in memory and rewrites LOG_FILE (tmpfs) on
--- every new line. rpcd's get_log reads LOG_FILE directly instead of
--- shelling out to `logread -e sing-box | tail -50` on every request — this
--- file only ever contains sing-box's own output (nothing else can write to
--- it), whereas logread mixes in every other service tagged similarly and
--- needs a broader tail to compensate.
---
--- LOG_FILE lives on /var/run (tmpfs) — a full-file rewrite per line is a
--- RAM-only operation, no flash wear, and at 100 lines the CPU cost is
--- negligible even on every single line on low-power routers.
+package.path = package.path .. ";/usr/lib/singbox/?.lua"
+local C = require "common"
 
 local LOG_FILE  = "/var/run/sing-box_log.txt"
 local MAX_LINES = 100
 
--- sing-box's own logger emits ANSI escape codes even when stdout isn't a
--- TTY, and passing --disable-color on the command line does not reliably
--- suppress all of them (confirmed by testing: cursor hide/show
--- "ESC[?25l"/"ESC[?25h", erase-line "ESC[2K", and cursor-movement sequences
--- still show up around its startup banner even with the flag set) — fine on
--- a real terminal, garbage ("[36mINFO[0m...", "[2K", stray carriage
--- returns) when dumped as plain text into the log modal. logread's own
--- timestamp/tag prefix on each line is untouched by any of this — only what
--- sing-box itself wrote is affected.
---
--- Matches the general CSI grammar (ESC '[' + parameter bytes 0-9;:<=>? + a
--- single final letter) rather than a color-only "ESC[<digits/;>m" pattern,
--- so cursor/erase-line codes get caught too, not just "...m" SGR/color
--- codes. Also drops stray carriage returns left behind by erase-line/redraw
--- sequences, so a mid-line "\r" can't make two log lines visually collapse
--- into one in the <pre> log viewer.
-local function strip_ansi(s)
-    s = s:gsub("\27%[[%d;:<=>?]*%a", "")
-    return (s:gsub("\r", ""))
-end
-
 local buf = {}
-
-local function flush_to_disk()
-    local f = io.open(LOG_FILE, "w")
-    if not f then return end
-    f:write(table.concat(buf, "\n"))
-    if #buf > 0 then f:write("\n") end
-    f:close()
-end
-
 for line in io.stdin:lines() do
-    table.insert(buf, strip_ansi(line))
+    buf[#buf + 1] = C.strip_ansi(line)
     if #buf > MAX_LINES then table.remove(buf, 1) end
-    flush_to_disk()
+    -- a full rewrite per line: tmpfs only (no flash wear), 100 lines are cheap
+    local f = io.open(LOG_FILE, "w")
+    if f then
+        f:write(table.concat(buf, "\n"), "\n")
+        f:close()
+    end
 end
 SINGBOX_LOGTAIL_LUA
 chmod 755 "/usr/sbin/singbox-logtail"
@@ -268,14 +224,17 @@ fi
 ok "/usr/sbin/singbox-logtail (inlined)"
 deploy_utility "src/initd--sing-box.sh"           "/etc/init.d/sing-box"             "755"
 deploy_utility "src/etc-singbox--update-rules.sh" "${SING_BOX_DIR}/update-rules.sh"  "755"
-deploy_utility "src/lib--singbox-validate.lua"    "/usr/lib/singbox/validate.lua"    "644"
+deploy_utility "src/lib--singbox-validate.lua"    "${LIB_DIR}/validate.lua"          "644"
+deploy_utility "src/lib--singbox-common.lua"      "${LIB_DIR}/common.lua"            "644"
 deploy_utility "src/www--singbox.html"            "${WWW_DIR}/singbox.html"           "644"
+deploy_utility "src/www--singbox-logo.gif"        "${WWW_DIR}/logo.gif"               "644"
 if [ "$DRY_RUN" != "1" ]; then
     sed -i "s/@@SINGA_VERSION@@/${SINGA_VERSION}/g" "${WWW_DIR}/singbox.html"
 fi
 deploy_utility "integrity-test.sh"          "/usr/sbin/singbox-integrity-test"    "755"
 deploy_utility "compiler-test.sh"           "/usr/sbin/singbox-compiler-test"     "755"
 deploy_utility "uninstall.sh"  "/usr/sbin/singbox-uninstall"  "755"
+[ "$DRY_RUN" != "1" ] && rm -rf /tmp/singa-src /tmp/singa-src.tar.gz
 ok "Core files and automation utilities installed successfully"
 
 # ── 5. Write RPcd ACL (inlined) ───────────────────────────────────────────────
@@ -286,16 +245,17 @@ cat > "${ACL_DIR}/singbox.json" << 'EOF'
   "singbox-ui": {
     "description": "Sing-Box Control Plane UI access",
     "read": {
-      "ubus": { "singbox": ["status", "get_config", "get_active_node"] },
+      "ubus": { "singbox": ["status", "get_config", "get_active_node", "get_node_health", "get_stats", "core_update_status", "node_probe_status"] },
       "uci":  { "singbox": ["*"] }
     },
     "write": {
       "ubus": { "singbox": [
         "add_node", "edit_node", "del_node", "set_settings",
         "add_rule", "del_rule",
-        "add_dns_rule", "del_dns_rule", "add_host", "del_host", "set_sub_cron",
-        "add_subscription", "update_sub", "toggle_sub_node",
-        "apply", "check_connectivity", "get_running_config", "get_log"
+        "add_host", "import_hosts", "del_host", "set_sub_cron",
+        "add_subscription", "update_sub", "toggle_sub_node", "toggle_sub_dedicated",
+        "apply", "update_rules", "check_connectivity", "get_running_config", "get_log",
+        "core_update_check", "core_update_start", "node_probe_start"
       ]},
       "uci": { "singbox": ["*"] }
     }
@@ -314,12 +274,13 @@ if command -v uci >/dev/null 2>&1; then
             uci batch << 'UCI'
 set singbox.main=main
 set singbox.main.enabled=0
-set singbox.main.route_mode=3
-set singbox.main.custom_dns=https://dns.cloudflare.com/dns-query
-set singbox.main.local_dns=tcp://1.1.1.1
+set singbox.main.route_mode=2
+set singbox.main.custom_dns="https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, https://94.140.15.15/dns-query"
+set singbox.main.local_dns="tcp://1.1.1.1, tcp://8.8.8.8, tcp://94.140.14.14"
 set singbox.main.dns_remote_detour=direct
 set singbox.main.block_dot=1
-set singbox.main.block_quic=1
+set singbox.main.watchdog=1
+set singbox.main.gomemlimit=75
 set singbox.main.cron_schedule="0 4 * * 1"
 commit singbox
 UCI
@@ -332,7 +293,7 @@ UCI
         if [ -z "$(uci -q get singbox.main.route_mode 2>/dev/null)" ]; then
             uci set singbox.main.route_mode=3
             uci -q delete singbox.main.rdbypass   2>/dev/null || true
-            uci -q delete singbox.main.tproxy_port 2>/dev/null || true
+            uci -q delete singbox.main.tproxy_port 2>/dev/null || true   # long gone: the port is fixed
             [ -z "$(uci -q get singbox.main.cron_schedule 2>/dev/null)" ] && \
                 uci set singbox.main.cron_schedule="0 4 * * 1"
             uci commit singbox
@@ -340,32 +301,54 @@ UCI
         else
             ok "Existing config up to date (route_mode=$(uci -q get singbox.main.route_mode))"
         fi
-        # 0.10.3: the failover option was retired — URLtest kicks in automatically with 2+ nodes
-        if [ -n "$(uci -q get singbox.main.failover 2>/dev/null)" ]; then
-            uci -q delete singbox.main.failover 2>/dev/null || true
-            uci commit singbox
-            ok "Removed deprecated singbox.main.failover"
-        fi
-        # 0.10.5: block_dot (blocks known public DNS resolvers by IP)
-        # is NOT written to UCI on upgrade — it's a pure nft add-on (unlike
-        # block_quic below, it doesn't touch sing-box's own route.rules), so
-        # only initd reads it, via `uci -q get ... || echo 1`, and the filter
-        # turns on right after the upgrade even for existing configs, without
-        # an explicit uci set. This is a deliberate departure from the usual
-        # "don't touch someone else's config silently" policy — can be
-        # disabled with: uci set singbox.main.block_dot=0
+        # retired options: failover (0.10.3), block_quic / block_ipv6 (0.11.0: both blockings are always on)
+        for retired in failover block_quic block_ipv6; do
+            if [ -n "$(uci -q get singbox.main.${retired} 2>/dev/null)" ]; then
+                uci -q delete singbox.main.${retired}
+                uci commit singbox
+                ok "Removed retired option singbox.main.${retired}"
+            fi
+        done
+        # block_dot (reject of known public DNS resolvers) is read by the init script with a default of 1,
+        # so it is on after an upgrade without being written to UCI; disable: uci set singbox.main.block_dot=0
         if [ -z "$(uci -q get singbox.main.block_dot 2>/dev/null)" ]; then
-            log "       0.10.5: blocking of known public DNS resolvers is enabled by default,"
-            log "       including for this existing configuration. Disable with: uci set singbox.main.block_dot=0"
+            log "       Blocking of known public DNS resolvers is on by default (uci set singbox.main.block_dot=0 to disable)"
         fi
-        # 0.10.5: block_quic — unlike block_dot above, this one changes
-        # sing-box's own route.rules (structural, not just an nft add-on), so
-        # it gets an explicit uci set on upgrade rather than a silent
-        # code-level fallback default.
-        if [ -z "$(uci -q get singbox.main.block_quic 2>/dev/null)" ]; then
-            uci set singbox.main.block_quic=1
+        # 0.11.0: Watchdog and GOMEMLIMIT (75 MiB) are on by default; an upgrade turns them on only
+        # where the option was never set (an explicit 0 is respected)
+        for opt_def in watchdog=1 gomemlimit=75; do
+            opt_name="${opt_def%%=*}"; opt_val="${opt_def#*=}"
+            if [ -z "$(uci -q get singbox.main.${opt_name} 2>/dev/null)" ]; then
+                uci set singbox.main.${opt_name}="${opt_val}"
+                uci commit singbox
+                ok "Migrated: ${opt_name}=${opt_val} (on by default)"
+            fi
+        done
+        # 0.11.0: "DNS for specific domains" is gone: drop leftover dns_rule sections
+        dns_rule_found=0
+        for dr_sec in $(uci -q show singbox 2>/dev/null | sed -n "s/^singbox\.\([^.=]*\)=dns_rule$/\1/p"); do
+            uci -q delete "singbox.${dr_sec}" 2>/dev/null || true
+            dns_rule_found=1
+        done
+        if [ "$dns_rule_found" = "1" ]; then
             uci commit singbox
-            ok "Migrated: block_quic=1 (QUIC blocked by default; disable with: uci set singbox.main.block_quic=0)"
+            ok "Removed retired dns_rule sections (DNS for specific domains was removed)"
+        fi
+        # 0.11.0: drop main.sub_dedicated entries ("<subscription>|<tag>") of subscriptions that no longer
+        # exist; only a whole entry is matched (tags may contain spaces)
+        if [ -n "$(uci -q get singbox.main.sub_dedicated 2>/dev/null)" ]; then
+            ded_before="$(uci -q get singbox.main.sub_dedicated 2>/dev/null)"
+            for ded_entry in $ded_before; do
+                case "$ded_entry" in *\|*) ;; *) continue ;; esac
+                ded_sub="${ded_entry%%|*}"
+                if [ "$(uci -q get singbox.${ded_sub} 2>/dev/null)" != "subscription" ]; then
+                    uci -q del_list singbox.main.sub_dedicated="${ded_entry}" 2>/dev/null || true
+                fi
+            done
+            if [ "$(uci -q get singbox.main.sub_dedicated 2>/dev/null)" != "$ded_before" ]; then
+                uci commit singbox
+                ok "Removed obsolete singbox.main.sub_dedicated entries"
+            fi
         fi
     fi
 else

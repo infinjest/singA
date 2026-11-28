@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>singA @@SINGA_VERSION@@</title>
+    <link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAACdUlEQVR42nWTS09TURSF1+m9YkDFtglMQKoD+CE69xWGCAnqP2DCUw0DH3MEo/wAxg21UCFAGBGoHREtjCRAKaHYKthyH5+Dtlcgcc9Ocr6dvfZey8wboVoZy5LvenIlhSRZ15okJO/0VL4kW1LItoTn1RHZ52HH9dTYcUt3nj5T9N49RTo7he+rkP2uQiqlvelplfdzunK+ybwRKdsiIfH1SQ+VQoF6/djfZzefD95/Dg5Yf/yIhKrMvBGqw5meHgBc3wdgbGQESdiWxdT793hnZzieB8D6g/tBEyWNYamjA+fkBNd1q/DYGJJoa2sjGo0iidXVVQAcx6FydMRCawtzxqBZie03r4Mx63AsFqNYLJLJZBgdHaVYLJJMJoN/3wYHmZVQMhTiOL2B67qMDA8HcD6fJ5FIsLKyAkB/fz+S+DA5ie/7HC4t8VlCqZvNUCqxubWFJLq6usjlcsTjcSTR0NDA4uIia2trtLS0YFsWhV+/qOzsMHf1KraMkUC2ZUmSAB0fH6tcLkuSQqGQwuGwGhsbJUm+78v3fRkjGaGahDSe5/HyxQskMT4+DkA8HiedTrO5uUlzczOSmJyYqEpYXq5KmJXYfvc2WE4ymaRUKjEwMEAulyObzRIOh6vw1FTw7/vQUG2JxrAUi+GcnuKcnQEwMzODJNrb24lEIkhiqga7rkulUGChtbV6xsBIvb3VO7suTrnMq5qcK7bN5MTEBZNtPHz4z0jnrZzp66Py82cw5s4lK5cPD9no7r5gZVNPYz1MTbdjanv2XJG7dxUNwpRV4UtKux8/qby3dyFM5nKcPdeTJ8mSFLpxXQJ5v0/+G+e/2o45nPr4O5EAAAAASUVORK5CYII=">
     <style>
         :root { --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --accent: #2563eb; --border: #334155; --danger: #ef4444; --success: #10b981; --warn: #f59e0b; }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, sans-serif; }
@@ -12,14 +13,53 @@
         body { background: var(--bg); color: var(--text); padding: 20px; }
         .container { max-width: 1200px; margin: 0 auto; }
         header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-        .status-pill { font-size: .8rem; padding: 4px 10px; border-radius: 20px; background: var(--card); border: 1px solid var(--border); }
+        .status-pill { font-size: .8rem; padding: 4px 10px; border-radius: 20px; background: var(--card); border: 1px solid var(--border); white-space: nowrap; }
         .status-pill.running { border-color: var(--success); color: var(--success); }
+        .status-pill.warn { border-color: #f59e0b; color: #f59e0b; }
+        /* Header pills with a control inside (databases, sing-box core): one flex row, same size and look */
+        .status-pill.pill-ctl { display: inline-flex; align-items: center; gap: 6px; }
+        /* The round control of the sing-box pill, it is the only interactive part of it:
+           green circle = the core runs, green hollow ring = stopped (green on purpose: it is what to press
+           after the install). Hover/focus: it grows, gets a halo and the action glyph (stop square / play
+           triangle); a click starts or stops the core. */
+        .core-dot { position: relative; flex: none; width: 14px; height: 14px; padding: 0; cursor: pointer; color: #fff;
+                    border: 2px solid var(--success); background: var(--success); border-radius: 50%;
+                    transition: transform .12s, box-shadow .12s, border-radius .12s, background .12s; }
+        .core-dot::after { content: ""; position: absolute; inset: 1px; background: currentColor; opacity: 0; transition: opacity .12s;
+                           clip-path: polygon(15% 15%, 85% 15%, 85% 85%, 15% 85%); }
+        .core-dot:hover, .core-dot:focus-visible { transform: scale(1.25); box-shadow: 0 0 0 3px rgba(148,163,184,.35); outline: none; }
+        .core-dot:hover::after, .core-dot:focus-visible::after { opacity: 1; }
+        .core-dot.off { background: transparent; border-color: var(--success); color: var(--success); }
+        .core-dot.off::after { clip-path: polygon(25% 10%, 90% 50%, 25% 90%); }    /* play */
+        .core-dot.busy { border-radius: 50%; cursor: progress; animation: core-pulse 1s ease-in-out infinite; }
+        .core-dot.busy::after { opacity: 0; }
+        @keyframes core-pulse { 50% { opacity: .35; } }
+        .ping-good { color: var(--success); }
+        .ping-mid { color: var(--warn); }
+        .ping-bad { color: var(--danger); }
+        .db-refresh { background: none; border: none; color: inherit; cursor: pointer; font-size: .9rem; line-height: 1; padding: 0 0 0 4px; }
+        .db-refresh:hover { color: var(--accent); }
+        .db-refresh:disabled { cursor: default; opacity: .6; }
+        .db-refresh.has-update { text-decoration: underline; font-weight: 700; }
+        .db-refresh.spin { display: inline-block; animation: db-spin 1s linear infinite; }
+        @keyframes db-spin { to { transform: rotate(360deg); } }
+        details.spoiler > summary { cursor: pointer; color: #94a3b8; font-size: .85rem; margin-bottom: 10px; user-select: none; }
+        details.spoiler > summary:hover { color: var(--text); }
+        .spoiler-count.has { color: #fff; font-weight: 700; }
+        #pill-node { max-width: 380px; overflow: hidden; text-overflow: ellipsis; }
+        .logo { width: 40px; height: 40px; flex: none; }
+        header h2 { display: flex; align-items: center; gap: 10px; }
+        /* Seen as: the colour of the code is set from JS (it fades to gray with the age of the result) */
+        .node-geo { white-space: nowrap; font-size: .85rem; color: #64748b; }
+        .node-geo.bad { color: #f59e0b; }
+        .node-health { white-space: nowrap; font-size: .8rem; color: #64748b; }
+        .node-health.bad { color: #f59e0b; }
+        input::placeholder { text-overflow: ellipsis; }
         .tabs { display: flex; gap: 10px; margin-bottom: 20px; }
         .tab-btn { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 10px 20px; cursor: pointer; border-radius: 6px; }
         .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
         .tab-content { display: none; }
         .tab-content.active { display: block; }
-        .grid { display: grid; grid-template-columns: 1fr; gap: 20px; }
         .card { background: var(--card); border: 1px solid var(--border); padding: 20px; border-radius: 8px; margin-bottom: 20px; }
         .card h3 { margin-bottom: 16px; font-size: 1rem; }
         .form-group { margin-bottom: 14px; }
@@ -29,22 +69,47 @@
         .btn:disabled { opacity: .5; cursor: not-allowed; }
         .btn-danger  { background: var(--danger); }
         .btn-success { background: var(--success); }
+        .btn-muted   { background: var(--border); }
+        /* "Сохранить изменения" with nothing to save: grey, and :disabled makes it inert */
+        .btn-idle    { background: var(--border); color: #94a3b8; }
+        .btn-idle:disabled { opacity: 1; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: .9rem; }
         th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
         th { color: #94a3b8; font-weight: 500; }
-        .latency { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: .8rem; font-weight: 600; }
-        .lat-good { background: #065f46; color: #6ee7b7; }
-        .lat-ok   { background: #78350f; color: #fcd34d; }
-        .lat-bad  { background: #7f1d1d; color: #fca5a5; }
-        .lat-none { color: #64748b; }
         .sub-badge { font-size: .75rem; color: #64748b; margin-left: 6px; }
         iframe { width: 100%; height: 75vh; border: none; border-radius: 8px; }
         #login-overlay { position: fixed; inset: 0; background: var(--bg); display: flex; justify-content: center; align-items: center; z-index: 1000; }
         .modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,.6); display:flex; justify-content:center; align-items:center; z-index:500; }
         .modal { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:24px; width:520px; max-width:95vw; max-height:90vh; overflow-y:auto; }
         .modal h3 { margin-bottom:16px; }
-        .modal-footer { display:flex; gap:8px; justify-content:flex-end; margin-top:16px; }
+        .modal-footer { display:flex; gap:8px; justify-content:flex-end; align-items:center; flex-wrap:wrap; margin-top:16px; }
         .btn-sm { padding:4px 10px; font-size:.85rem; }
+        /* Card header: the title on the left, controls on the right. One fixed height for every card, so the
+           title and the control row sit at the same level in "Подписки", "Узлы" and any card added later */
+        .card h3.card-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; min-height:28px; }
+        .card-head-ctl { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+        .card-head-ctl label { margin:0; font-weight:400; }
+        .card-head-ctl select, .card-head-ctl .btn { height:28px; padding:0 10px; font-size:.85rem; width:auto; }
+        /* Row of buttons at the bottom of a card; .push-right moves a control group to the right corner */
+        .actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; align-items:center; }
+        .push-right { margin-left:auto; }
+        .inline-ctl { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+        .inline-ctl label { display:inline-flex; align-items:center; gap:6px; margin:0; color:#94a3b8; font-size:.85rem; white-space:nowrap; }
+        .inline-ctl select { width:auto; }
+        .inline-ctl input[type="checkbox"] { margin:0; }
+        .hint { margin-top:6px; color:#64748b; font-size:.8rem; }
+        /* The "i" in a circle: the text behind it opens on a click (toggleInfo) */
+        .info-wrap { position:relative; display:inline-flex; }
+        .info-btn { width:22px; height:22px; padding:0; display:inline-flex; align-items:center; justify-content:center; cursor:pointer;
+                    background:none; border:1.5px solid #94a3b8; border-radius:50%; color:#94a3b8;
+                    font-family:Georgia, "Times New Roman", serif; font-style:italic; font-weight:700; font-size:.85rem; line-height:1; }
+        .info-btn:hover, .info-btn[aria-expanded="true"] { color:var(--text); border-color:var(--text); }
+        .info-btn.warn { color:var(--warn); border-color:var(--warn); }
+        .info-pop { position:absolute; right:0; bottom:calc(100% + 8px); width:min(440px, 80vw); z-index:60; padding:10px 12px;
+                    background:var(--bg); border:1px solid var(--border); border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,.35);
+                    color:#94a3b8; font-size:.8rem; line-height:1.45; }
+        .info-pop[hidden] { display:none; }
+        .info-pop.warn { color:var(--warn); }
         .col-actions { width: 1%; white-space: nowrap; text-align: right; }
         /* div inside the cell: max-width on the <td> itself does not work in auto table layout.
            Fixed width: the column keeps its size when the URL is revealed. The mask is a long run of "*" clipped to that width (fills the column, no "…") */
@@ -55,20 +120,19 @@
         .row-actions { display:inline-flex; gap:4px; justify-content:flex-end; }
         .sub-meta { font-size:.75rem; color:#64748b; margin-top:2px; }
         .toggle-off { background: var(--border); color: #94a3b8; }
-        .toggle-dirty { background: #f59e0b; color: #1e293b; font-weight: 600; }
         .suggest-box { position: absolute; left: 0; right: 0; top: 100%; margin-top: 2px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; max-height: 180px; overflow-y: auto; z-index: 50; box-shadow: 0 4px 12px rgba(0,0,0,.3); }
         .suggest-item { padding: 7px 12px; font-size: .85rem; cursor: pointer; }
         .suggest-item:hover, .suggest-item.active { background: var(--accent); color: #fff; }
-		@media (max-width: 600px) {
-			body { padding: 10px; }
-			.card { padding: 14px; }
-			header { flex-wrap: wrap; gap: 8px; }
-			.tabs { overflow-x: auto; gap: 6px; }
-			.tab-btn { padding: 8px 12px; white-space: nowrap; flex: none; }
-			table { display: block; overflow-x: auto; white-space: nowrap; }
-			.modal { padding: 16px; }
-			.modal [style*="grid-template-columns"] { grid-template-columns: 1fr !important; }
-		}
+        @media (max-width: 600px) {
+            body { padding: 10px; }
+            .card { padding: 14px; }
+            header { flex-wrap: wrap; gap: 8px; }
+            .tabs { overflow-x: auto; gap: 6px; }
+            .tab-btn { padding: 8px 12px; white-space: nowrap; flex: none; }
+            table { display: block; overflow-x: auto; white-space: nowrap; }
+            .modal { padding: 16px; }
+            .modal [style*="grid-template-columns"] { grid-template-columns: 1fr !important; }
+        }
     </style>
 </head>
 <body>
@@ -84,13 +148,12 @@
 
 <div class="container">
     <header>
-        <h2>singA <span id="singa-ver">@@SINGA_VERSION@@</span></h2>
-        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <span id="pill-core" class="status-pill">Ядро: ...</span>
-            <span id="pill-sb-ver" class="status-pill" style="display:none"></span>
-            <span id="pill-db-mtime" class="status-pill" style="display:none"></span>
+        <h2 style="flex-shrink:0"><span>singA <span id="singa-ver">@@SINGA_VERSION@@</span></span><img class="logo" src="logo.gif" alt=""></h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+            <span id="pill-sb-ver" class="status-pill pill-ctl"><button id="core-dot" type="button" class="core-dot off" onclick="toggleEnabled()" title="Запустить / остановить ядро" aria-label="Запустить / остановить ядро"></button><span id="core-text">sing-box …</span><button id="btn-core-refresh" type="button" class="db-refresh" onclick="onCorePillClick(event)" title="Проверить обновление ядра">⟳</button></span>
+            <span id="pill-db-mtime" class="status-pill pill-ctl" style="display:none"><span id="db-text"></span><button id="btn-db-refresh" type="button" class="db-refresh" onclick="refreshDb(event)" title="Обновить базы сейчас">⟳</button></span>
             <span id="pill-node" class="status-pill" style="display:none"></span>
-            <button id="btn-toggle" class="btn toggle-off" onclick="toggleEnabled()" style="min-width:140px">...</button>
+            <span id="pill-res" class="status-pill" style="display:none"></span>
         </div>
     </header>
 
@@ -100,141 +163,157 @@
     </div>
 
     <div id="tab-routing" class="tab-content active">
-        <div class="grid">
-            <div class="card">
-                <h3>Конфигурация прокси</h3>
-                <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-end">
-                    <div class="form-group" style="flex:1;min-width:200px">
-                        <label>Режим маршрутизации</label>
-                        <select id="cfg-route-mode" onchange="onRouteModeChange()">
-                            <option value="1">1 — Всё в proxy</option>
-                            <option value="2">2 — Всё в proxy кроме РУ</option>
-                            <option value="3">3 — Обход РКН (дефолт)</option>
-                        </select>
-                    </div>
-                    <div class="form-group" id="cfg-cron-group" style="flex:1;min-width:180px">
-                        <label>Обновление баз</label>
-                        <select id="cfg-cron" onchange="markDirty()">
-                            <option value="0 4 * * *">Раз в день</option>
-                            <option value="0 4 * * 1">Раз в неделю</option>
-                            <option value="0 4 1 * *">Раз в месяц</option>
-                            <option value="disable">Не обновлять</option>
-                        </select>
-                    </div>
+        <div class="card">
+            <h3>Конфигурация прокси</h3>
+            <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-end">
+                <div class="form-group" style="flex:1;min-width:200px">
+                    <label>Режим маршрутизации</label>
+                    <select id="cfg-route-mode" onchange="onRouteModeChange()">
+                        <option value="1">1 — Всё в прокси (возможна компрометация и блокировка РКН)</option>
+                        <option value="2">2 — Всё в прокси, кроме РУ (рекомендуется)</option>
+                        <option value="3">3 — Обход РКН (возможны утечки DNS и блокировки сервисов)</option>
+                    </select>
                 </div>
-
-                <div style="display:flex;gap:15px;flex-wrap:wrap;margin-top:4px">
-                    <div class="form-group" style="flex:1;min-width:220px">
-                        <label>Upstream DNS (для заблокированных доменов)</label>
-                        <select id="cfg-dns-select" onchange="onDnsSelectChange('dns')">
-                            <option value="https://dns.cloudflare.com/dns-query">Cloudflare DoH https://dns.cloudflare.com/dns-query (дефолт)</option>
-                            <option value="https://dns.adguard-dns.com/dns-query">AdGuard DoH https://dns.adguard-dns.com/dns-query</option>
-                            <option value="https://dns.google/dns-query">Google DoH https://dns.google/dns-query</option>
-                            <option value="__custom__">Задать свой...</option>
-                        </select>
-                        <input type="text" id="cfg-dns" placeholder="https://host[:порт][/путь]" style="margin-top:6px;display:none" oninput="markDirty()">
-                        <select id="cfg-dns-remote-detour" style="margin-top:6px" onchange="markDirty()">
-                            <option value="direct">Напрямую (быстрее, если провайдер не режет этот DNS — дефолт)</option>
-                            <option value="proxy">Через прокси-узел (надёжнее, если провайдер режет)</option>
-                        </select>
-                        <label style="display:flex;align-items:center;gap:6px;margin-top:8px;color:#94a3b8;font-size:.85rem"><input type="checkbox" id="cfg-block-quic" onchange="markDirty()"> Блокировать QUIC (UDP/443, дефолт)</label>
-                    </div>
-                    <div class="form-group" style="flex:1;min-width:220px">
-                        <label>Local DNS (напрямую)</label>
-                        <select id="cfg-local-dns-select" onchange="onDnsSelectChange('local')">
-                            <option value="tcp://1.1.1.1">Cloudflare tcp://1.1.1.1 (дефолт)</option>
-                            <option value="tcp://77.88.8.8">Яндекс tcp://77.88.8.8</option>
-                            <option value="tcp://94.140.14.14">AdGuard tcp://94.140.14.14</option>
-                            <option value="tcp://8.8.8.8">Google tcp://8.8.8.8</option>
-                            <option value="__custom__">Задать свой...</option>
-                        </select>
-                        <input type="text" id="cfg-local-dns" placeholder="tcp://... (или tls://host[:порт] для DoT)" style="margin-top:6px;display:none" oninput="markDirty()">
-                    </div>
-                </div>
-
-                <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
-                    <button class="btn btn-success" id="btn-apply" onclick="saveSettings()">Применить конфигурацию</button>
-                    <button class="btn" style="background:var(--border)" onclick="checkConnectivity()">Проверить связь</button>
-                    <button class="btn" style="background:var(--border)" onclick="downloadConfig()">Скачать конфиг</button>
-                    <button class="btn" style="background:var(--border)" onclick="showLog()">Лог</button>
+                <div class="form-group" id="cfg-cron-group" style="flex:1;min-width:180px">
+                    <label>Обновление баз</label>
+                    <select id="cfg-cron" onchange="markDirty()">
+                        <option value="0 4 * * *">Раз в день</option>
+                        <option value="0 4 * * 1">Раз в неделю</option>
+                        <option value="0 4 1 * *">Раз в месяц</option>
+                        <option value="disable">Не обновлять</option>
+                    </select>
                 </div>
             </div>
 
-            <div id="card-routing-rules" class="card">
-                <h3>Правила маршрутизации (Исключения)</h3>
-                <div style="background:var(--bg);padding:15px;border-radius:6px;margin-bottom:15px;border:1px solid var(--border)">
-                    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-                        <div style="flex:1;min-width:140px"><label>IP источника (LAN):</label><input type="text" id="rule-source" placeholder="Пусто = для всех"></div>
-                        <div style="flex:2;min-width:180px;position:relative"><label>Домены (можно через запятую, можно geosite:name):</label><input type="text" id="rule-domain" placeholder="user.papervpn.lol, geosite:github, last.fm" autocomplete="off" oninput="suggestCategory(this)" onblur="setTimeout(()=>hideSuggest('rule-domain'),150)"><div id="rule-domain-suggest" class="suggest-box" hidden></div></div>
-                        <div style="flex:1;min-width:140px"><label>IP назначения:</label><input type="text" id="rule-ip" placeholder="Пусто, если заданы домены"></div>
-                        <div style="flex:1;min-width:120px">
-                            <label>Действие:</label>
-                            <select id="rule-outbound"><option value="proxy">Proxy (Туннель)</option><option value="direct">Direct (Напрямую)</option></select>
-                        </div>
-                        <button class="btn" onclick="addUserRule()" style="height:38px;padding:0 15px">Добавить</button>
-                    </div>
+            <div style="display:flex;gap:15px;flex-wrap:wrap;margin-top:4px">
+                <div class="form-group" style="flex:1;min-width:220px">
+                    <label>Upstream DNS (для заблокированных доменов)</label>
+                    <select id="cfg-dns-select" onchange="onDnsSelectChange('dns')">
+                        <option value="https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, https://94.140.15.15/dns-query">Группа: Cloudflare + Google + AdGuard (дефолт)</option>
+                        <option value="https://1.1.1.1/dns-query">Cloudflare DoH https://1.1.1.1/dns-query</option>
+                        <option value="https://8.8.8.8/dns-query">Google DoH https://8.8.8.8/dns-query</option>
+                        <option value="https://94.140.15.15/dns-query">AdGuard DoH https://94.140.15.15/dns-query</option>
+                        <option value="__custom__">Задать свой...</option>
+                    </select>
+                    <input type="text" id="cfg-dns" placeholder="https://host[:порт][/путь]; несколько адресов через запятую = группа (до 3)" style="margin-top:6px;display:none" oninput="markDirty()">
+                    <label style="display:flex;align-items:center;gap:6px;margin-top:8px;color:#94a3b8;font-size:.85rem" title="По умолчанию выключено: запрос к DNS уходит напрямую. Включите, если провайдер блокирует публичные DoH-серверы"><input type="checkbox" id="cfg-dns-remote-detour" onchange="markDirty()"> Запрос через прокси</label>
                 </div>
-                <table id="rules-table"><thead><tr><th>Источник</th><th>Домены</th><th>IP назначения</th><th>Действие</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
+                <div class="form-group" style="flex:1;min-width:220px">
+                    <label>Local DNS (для РУ и/или незаблокированных доменов)</label>
+                    <select id="cfg-local-dns-select" onchange="onDnsSelectChange('local')">
+                        <option value="tcp://1.1.1.1, tcp://8.8.8.8, tcp://94.140.14.14">Группа: Cloudflare + Google + AdGuard (дефолт)</option>
+                        <option value="tcp://1.1.1.1">Cloudflare tcp://1.1.1.1</option>
+                        <option value="tcp://77.88.8.8">Яндекс tcp://77.88.8.8</option>
+                        <option value="tcp://94.140.14.14">AdGuard tcp://94.140.14.14</option>
+                        <option value="tcp://8.8.8.8">Google tcp://8.8.8.8</option>
+                        <option value="__custom__">Задать свой...</option>
+                    </select>
+                    <input type="text" id="cfg-local-dns" placeholder="tcp://... (или tls://host[:порт] для DoT); несколько адресов через запятую = группа (до 3)" style="margin-top:6px;display:none" oninput="markDirty()">
+                </div>
             </div>
 
-            <div id="card-dns-rules" class="card">
-                <h3>DNS для конкретных доменов</h3>
-                <div style="background:var(--bg);padding:15px;border-radius:6px;margin-bottom:15px;border:1px solid var(--border)">
-                    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-                        <div style="flex:2;min-width:200px"><label>Домены (через запятую):</label><input type="text" id="dns-rule-domain" placeholder="gemini.google.com"></div>
-                        <div style="flex:2;min-width:220px"><label>DNS сервер (DoT/DoH):</label><input type="text" id="dns-rule-server" placeholder="https://dns.magicdns.ru/dns-query"></div>
-                        <div style="min-width:160px"><label style="display:flex;align-items:center;gap:5px;height:38px"><input type="checkbox" id="dns-rule-via-proxy"> Запрос через прокси</label></div>
-                        <button class="btn" onclick="addDnsRule()" style="height:38px;padding:0 15px">Добавить</button>
-                    </div>
+            <div class="actions">
+                <button class="btn btn-idle" id="btn-apply" onclick="saveSettings()" disabled>Сохранить изменения</button>
+                <button class="btn btn-muted" onclick="checkConnectivity()">Проверить связь</button>
+                <button class="btn btn-muted" onclick="downloadConfig()">Скачать конфиг</button>
+                <button class="btn btn-muted" onclick="showLog()">Лог</button>
+                <div class="inline-ctl push-right">
+                    <label><input type="checkbox" id="cfg-gomem" onchange="onGomemChange()"> Включить GOMEMLIMIT</label>
+                    <select id="cfg-gomem-mb" onchange="onGomemChange()" disabled aria-label="Предел памяти sing-box (GOMEMLIMIT)">
+                        <option value="64">64 МиБ</option>
+                        <option value="75" selected>75 МиБ (проверено на NX31, 256 МБ RAM)</option>
+                        <option value="96">96 МиБ</option>
+                        <option value="128">128 МиБ</option>
+                        <option value="192">192 МиБ</option>
+                        <option value="256">256 МиБ</option>
+                    </select>
+                    <span class="info-wrap">
+                        <button type="button" class="info-btn" id="gomem-info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-controls="gomem-hint" title="Что такое GOMEMLIMIT" aria-label="Что такое GOMEMLIMIT">i</button>
+                        <div class="info-pop" id="gomem-hint" role="note" hidden>Мягкий предел памяти Go: сборщик мусора работает активнее, и sing-box реже раздувается до OOM-kill (на роутере с 256 МБ RAM без swap это обрыв связи и мигание Wi-Fi). Предел «мягкий»: при очень высокой нагрузке RSS может его превысить. Не ставьте ниже обычного RSS (~70 МБ) — GC начнёт постоянно грузить процессор. Если OOM остаются — включите zram-swap или уменьшите число узлов и наборов geosite:&lt;категория&gt;. Изменение вступает в силу после «Сохранить изменения» и перезапускает sing-box.</div>
+                    </span>
                 </div>
-                <table id="dns-rules-table"><thead><tr><th>Домены</th><th>DNS сервер</th><th>Через прокси</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
             </div>
+        </div>
 
-            <div id="card-hosts" class="card">
-                <h3>Hosts (свои DNS-записи)</h3>
-                <div style="background:var(--bg);padding:15px;border-radius:6px;margin-bottom:15px;border:1px solid var(--border)">
-                    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-                        <div style="flex:2;min-width:200px"><label>Домен:</label><input type="text" id="host-domain" placeholder="ntc.party"></div>
-                        <div style="flex:1;min-width:160px"><label>IP:</label><input type="text" id="host-ip" placeholder="130.255.77.28"></div>
-                        <button class="btn" onclick="addHost()" style="height:38px;padding:0 15px">Добавить</button>
+        <div id="card-routing-rules" class="card">
+            <h3>Правила маршрутизации (Исключения)</h3>
+            <div style="background:var(--bg);padding:15px;border-radius:6px;margin-bottom:15px;border:1px solid var(--border)">
+                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+                    <div style="flex:2;min-width:200px"><label>Источник (LAN):</label><input type="text" id="rule-source" placeholder="Пусто = все. 192.168.1.50, 10.0.0.0/24" title="Через запятую или пробел: IP, IP/маска, IP:порт, IP:порт-порт, [IPv6]:порт (IPv6 с портом только в скобках), :порт и :порт-порт (любой адрес). Каждая запись с портом - отдельное правило"></div>
+                    <div style="flex:2;min-width:180px;position:relative"><label>Домены (можно через запятую, можно geosite:name):</label><input type="text" id="rule-domain" placeholder="user.papervpn.lol, geosite:github, geosite:category-ads-all" autocomplete="off" oninput="suggestCategory(this)" onblur="setTimeout(()=>hideSuggest('rule-domain'),150)"><div id="rule-domain-suggest" class="suggest-box" hidden></div></div>
+                    <div style="flex:1;min-width:140px"><label>IP назначения:</label><input type="text" id="rule-ip" placeholder="Пусто, если заданы домены"></div>
+                    <div style="min-width:110px"><label style="display:flex;align-items:center;gap:5px;height:38px" title="Трафик BitTorrent определяется по содержимому (sniff). Шифрованный BitTorrent может не определяться"><input type="checkbox" id="rule-bt"> BitTorrent</label></div>
+                    <div style="flex:1;min-width:120px">
+                        <label>Действие:</label>
+                        <select id="rule-outbound"><option value="proxy">Proxy (Основные узлы)</option><option value="direct">Direct (Напрямую)</option><option value="dedicated" id="rule-opt-dedicated" disabled title="Нет узлов с флагом «Dedicated»">Dedicated (Выделенные узлы)</option><option value="reject" title="Соединение отклоняется, имя не резолвится. Для блокировки рекламы: домен geosite:category-ads-all">Reject (Отклонять)</option></select>
                     </div>
+                    <button class="btn" onclick="addUserRule()" style="height:38px;padding:0 15px">Добавить</button>
                 </div>
-                <table id="hosts-table"><thead><tr><th>Домен</th><th>IP</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
             </div>
+            <details class="spoiler" id="spoiler-rules"><summary>Показать правила (<span class="spoiler-count" id="count-rules">0</span>)</summary>
+            <table id="rules-table"><thead><tr><th>Источник</th><th>Домены</th><th>IP назначения</th><th>Протокол</th><th>Действие</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
+            </details>
+        </div>
+
+        <div id="card-hosts" class="card">
+            <h3>Hosts (свои DNS-записи)</h3>
+            <div style="background:var(--bg);padding:15px;border-radius:6px;margin-bottom:15px;border:1px solid var(--border)">
+                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+                    <div style="flex:2;min-width:200px"><label>Домен:</label><input type="text" id="host-domain" placeholder="ntc.party"></div>
+                    <div style="flex:1;min-width:160px"><label>IP:</label><input type="text" id="host-ip" placeholder="130.255.77.28"></div>
+                    <input type="file" id="hosts-file" style="display:none" accept=".txt,.hosts,text/plain" onchange="importHostsFile(event)">
+                    <button class="btn btn-success" onclick="document.getElementById('hosts-file').click()" style="height:38px;padding:0 15px" title="Файл в формате hosts: «IP имя [имя ...]», комментарии после #">Импорт файла</button>
+                    <button class="btn" onclick="addHost()" style="height:38px;padding:0 15px">Добавить</button>
+                </div>
+            </div>
+            <details class="spoiler" id="spoiler-hosts"><summary>Показать записи (<span class="spoiler-count" id="count-hosts">0</span>)</summary>
+            <table id="hosts-table"><thead><tr><th>Домен</th><th>IP</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
+            </details>
         </div>
     </div>
 
     <div id="tab-nodes" class="tab-content">
         <div class="card">
-            <h3 style="display:flex;justify-content:space-between;align-items:center">
+            <h3 class="card-head">
                 <span>Подписки</span>
-                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                    <label style="margin:0">Автообновление</label>
-                    <select id="cfg-sub-cron" onchange="setSubCron()" style="width:auto">
+                <div class="card-head-ctl">
+                    <label for="cfg-sub-cron">Автообновление</label>
+                    <select id="cfg-sub-cron" onchange="setSubCron()">
                         <option value="disable">Не обновлять</option>
                         <option value="0 */6 * * *">Каждые 6 часов</option>
                         <option value="0 */12 * * *">Каждые 12 часов</option>
                         <option value="30 4 * * *">Раз в день</option>
                     </select>
-                    <button class="btn" onclick="addSubscription()">+ Подписка</button>
+                    <button class="btn btn-sm" onclick="addSubscription()">+ Подписка</button>
                 </div>
             </h3>
             <table id="sub-table"><thead><tr><th>Имя</th><th>URL</th><th>Узлов</th><th class="col-actions"></th></tr></thead><tbody></tbody></table>
         </div>
         <div class="card">
-            <h3 style="display:flex;justify-content:space-between;align-items:center">
+            <h3 class="card-head">
                 <span>Узлы</span>
-                <button class="btn btn-sm" style="background:var(--border)" onclick="toggleAllNodes()">Включить/выключить все узлы</button>
+                <div class="card-head-ctl">
+                    <span id="probe-status" style="font-size:.8rem;color:#64748b;font-weight:400"></span>
+                    <button class="btn btn-sm btn-muted" id="btn-probe" onclick="startProbe()" title="Страна выхода каждого узла (2ip.io). Узлы проверяются по очереди, это несколько запросов на узел. При 2+ узлах и включённом Watchdog выбор узла на время проверки переключается по очереди (трафик LAN идёт через проверяемый узел), затем возвращается">Обновить локацию</button>
+                    <button class="btn btn-sm btn-muted" onclick="toggleAllNodes()">Включить/выключить все узлы</button>
+                </div>
             </h3>
-            <table id="nodes-table"><thead><tr><th>Тег</th><th>Протокол</th><th>Сервер</th><th>Порт</th><th></th></tr></thead><tbody></tbody></table>
-                        <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
-                                <input type="file" id="vpn-upload-node" style="display:none" accept=".vpn,.conf,.json" onchange="importVpnFile(event)">
-                                <button class="btn btn-success" onclick="document.getElementById('vpn-upload-node').click()">Импорт файла Amnezia/WARP (.vpn/.conf)</button>
-                                <button class="btn btn-success" onclick="importVlessUri()">+ VLESS/HY2 URI</button>
-                        </div>
+            <table id="nodes-table"><thead><tr><th>Тег</th><th>Протокол</th><th>Сервер</th><th>Порт</th><th title="Последний успешный тест urltest">Пинг</th><th title="Страна выхода (ISO-код) так, как её увидит клиент за роутером на 2ip.io при этом узле (с учётом режима маршрутизации). RU - красным, остальные страны - зелёным. Цвет блёкнет до серого по мере устаревания результата. Если узлы нельзя выбирать по одному (один узел или выключен Watchdog), клиентский результат есть только у активного узла, у остальных - выход через сам узел">Seen as</th><th></th></tr></thead><tbody></tbody></table>
+            <div class="actions">
+                <button class="btn btn-success" onclick="openImportModal()" title="Ссылки vless:// и hy2:// (hysteria2://), vpn:// из Amnezia, конфиги AmneziaWG / WireGuard / WARP (текст [Interface]/[Peer] из буфера или файлы .vpn/.conf). Можно сразу несколько">Импорт ссылки vless/hy2 или конфига Amnezia/WARP</button>
+                <div class="inline-ctl push-right">
+                    <label for="cfg-node-mode">Выбор узла</label>
+                    <select id="cfg-node-mode" onchange="onNodeModeChange()">
+                        <option value="least_test">Самый быстрый (дефолт)</option>
+                        <option value="failover">Держаться за рабочий (failover)</option>
+                        <option value="round_robin">Балансировка по пулу узлов</option>
+                    </select>
+                    <label title="Раз в ~3 минуты: HTTPS ≥ 20 КБ через активный узел, при двух неудачах подряд автопереключение (~15–20 МБ/сутки)"><input type="checkbox" id="cfg-watchdog" onchange="onWatchdogChange()"> Watchdog: проверка активного узла</label>
+                </div>
+            </div>
+            <div id="wd-status" class="hint" style="text-align:right"></div>
         </div>
     </div>
-
 
 </div>
 
@@ -242,12 +321,29 @@
 let ubusToken = "00000000000000000000000000000000";
 let statusTimer = null; let loadedRouteMode = null;
 let dirty = false; let currentEnabled = false;
+// Defaults of the DNS fields: a group of three, comma separated. The <option value> of the group preset
+// in the selects must be exactly these strings (also the defaults of the compiler and install.sh).
+const DEFAULT_UPSTREAM_DNS = 'https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, https://94.140.15.15/dns-query';
+const DEFAULT_LOCAL_DNS    = 'tcp://1.1.1.1, tcp://8.8.8.8, tcp://94.140.14.14';
+let dbWasUpdating = false;
 let subUrls = {};  // subscription section → full URL; it reaches the DOM only after a click on the URL cell (toggleSubUrl)
+
+// Applies what was written to UCI (a running core reloads, a stopped one is left alone) and redraws the panel
+async function applyAndReload() {
+    await ubusCall("singbox", "apply");
+    return loadData();
+}
+
+// true (after an alert) when an rpc call failed; needOk: the reply must also carry status "ok"
+// (a call refused by ubus, e.g. for a missing ACL right, answers without "error")
+function rpcFailed(res, fallback, needOk = false) {
+    if (res.error || (needOk && res.status !== 'ok')) { alert('Ошибка: ' + errText(res, fallback)); return true; }
+    return false;
+}
 
 async function toggleNode(sec, newVal) {
     await ubusCall("singbox", "edit_node", { section: sec, node: { enabled: newVal } });
-    await ubusCall("singbox", "apply");
-    loadData();
+    await applyAndReload();
 }
 
 async function toggleAllNodes() {
@@ -260,8 +356,7 @@ async function toggleAllNodes() {
     for (const [sec] of entries) {
         await ubusCall("singbox", "edit_node", { section: sec, node: { enabled: newVal } });
     }
-    await ubusCall("singbox", "apply");
-    loadData();
+    await applyAndReload();
     showToast(anyEnabled ? 'Все узлы выключены' : 'Все узлы включены');
 }
 
@@ -278,11 +373,24 @@ function shareSubNode(btn) {
     });
 }
 
+// "Rules only" (dedicated): the node leaves the general pool (proxy / proxy-auto / Watchdog) and serves only
+// rules whose action is Dedicated. A plain node carries the flag in its UCI section, a subscription node in the list main.sub_dedicated.
+async function toggleNodeDedicated(sec, newVal) {
+    const res = await ubusCall("singbox", "edit_node", { section: sec, node: { dedicated: newVal } });
+    if (rpcFailed(res, 'не удалось изменить узел', true)) return;
+    await applyAndReload();
+}
+
+async function toggleSubDedicated(btn) {
+    const res = await ubusCall("singbox", "toggle_sub_dedicated", { subscription: btn.dataset.sub, tag: btn.dataset.tag, dedicated: btn.dataset.ded });
+    if (rpcFailed(res, 'не удалось изменить узел', true)) return;
+    await applyAndReload();
+}
+
 async function toggleSubNode(btn) {
     const res = await ubusCall("singbox", "toggle_sub_node", { subscription: btn.dataset.sub, tag: btn.dataset.tag, enabled: btn.dataset.val });
-    if (res.error || res.status !== 'ok') { alert('Ошибка: ' + (typeof res.error === 'string' ? res.error : 'не удалось изменить узел')); return; }
-    await ubusCall("singbox", "apply");
-    loadData();
+    if (rpcFailed(res, 'не удалось изменить узел', true)) return;
+    await applyAndReload();
 }
 
 // AmneziaWG 3.x (core sing-box-lx >= 1.14.0-lx.32): [key in .conf, node field].
@@ -336,6 +444,7 @@ function exportNode(n) {
         if (n.thost)      params.set('host', n.thost);
         if (n.mode)       params.set('mode', n.mode);
         if (n.flow)       params.set('flow', n.flow);
+        if (n.encryption) params.set('encryption', n.encryption);
         uri = `vless://${n.uuid}@${n.server}:${n.server_port}?${params.toString()}#${encodeURIComponent(n.tag || '')}`;
     } else if (n.type === 'amneziawg' || n.type === 'wireguard') {
         let iface = `[Interface]\nPrivateKey = ${n.private_key || ''}\nAddress = ${n.local_address || ''}\n`;
@@ -433,11 +542,11 @@ function openEditModal(btnEl) {
             document.getElementById('edit-persistent-keepalive').value = n.persistent_keepalive || '';
         }
     }
-    document.getElementById('edit-modal').style.display = 'flex';
+    setModal('edit-modal', true);
 }
 
 function closeEditModal() {
-    document.getElementById('edit-modal').style.display = 'none';
+    setModal('edit-modal', false);
 }
 
 async function saveEditNode() {
@@ -499,18 +608,35 @@ async function saveEditNode() {
     }
 
     const res = await ubusCall("singbox", "edit_node", { section: sec, node });
-    if (res.error) { alert('Ошибка: ' + res.error); return; }
+    if (rpcFailed(res, 'запрос не выполнен')) return;
 
-    await ubusCall("singbox", "apply");
     closeEditModal();
-    loadData();
+    await applyAndReload();
 }
+
+// One JSON-RPC call to ubus; the parsed envelope is returned as is
+async function rpcPost(session, obj, method, params) {
+    const res = await fetch('/ubus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "call", params: [session, obj, method, params] }) });
+    return res.json();
+}
+
+// Text of an rpc error for a message: the router's own text, else `fallback` (a failed call itself
+// gives { error: true }, which must not end up in an alert as "Ошибка: true")
+function errText(r, fallback) { return (r && typeof r.error === 'string' && r.error) ? r.error : fallback; }
+
+// Shows / hides an element whose display comes from the stylesheet (pills)
+function setShown(el, on) { el.style.display = on ? '' : 'none'; }
+
+// Opens / closes a modal overlay by id
+function setModal(id, open) { document.getElementById(id).style.display = open ? 'flex' : 'none'; }
 
 async function ubusCall(obj, method, params = {}) {
     try {
-        const res = await fetch('/ubus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "call", params: [ubusToken, obj, method, params] }) });
-        const d = await res.json();
-        return (d.result && d.result[1]) ? d.result[1] : (d.result || { error: true });
+        const d = await rpcPost(ubusToken, obj, method, params);
+        if (d.result && d.result[1]) return d.result[1];
+        // [N] with N != 0 is a refused call (no ACL right, unknown method): a failure, not an empty answer
+        if (Array.isArray(d.result) && d.result[0] !== 0) return { error: true, code: d.result[0] };
+        return d.result || { error: true };
     } catch(e) { return { error: true, message: e.message }; }
 }
 
@@ -518,13 +644,13 @@ async function initAuth() {
     const pass = document.getElementById('rpc-pass').value;
     document.getElementById('login-error').textContent = '';
     try {
-        const res = await fetch('/ubus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "call", params: ["00000000000000000000000000000000", "session", "login", { username: "root", password: pass }] }) });
-        const d = await res.json();
+        const d = await rpcPost("00000000000000000000000000000000", "session", "login", { username: "root", password: pass });
         if (d.result?.[1]?.ubus_rpc_session) {
             ubusToken = d.result[1].ubus_rpc_session;
             document.getElementById('login-overlay').style.display = 'none';
             await loadData();
             statusTimer = setInterval(updateStatus, 5000);
+            resumeCoreUpdate();
         } else document.getElementById('login-error').textContent = 'Неверный пароль';
     } catch(e) { document.getElementById('login-error').textContent = 'Ошибка соединения'; }
 }
@@ -539,49 +665,182 @@ function switchTab(e, tabId) {
 function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 async function updateStatus() {
+    fadeProbeCells();
     const s = await ubusCall("singbox", "status");
-    const pill = document.getElementById('pill-core');
-    pill.textContent = "Ядро: " + (s.running ? "Запущено" : "Остановлено");
-    pill.className   = "status-pill" + (s.running ? " running" : "");
-
-    if (s.sb_version) {
-        const p = document.getElementById('pill-sb-ver');
-        p.style.display = 'inline-block';
-        p.textContent = 'sing-box ' + s.sb_version;
-    }
-    const dbPill = document.getElementById('pill-db-mtime');
-    if (s.db_mtime) {
-        dbPill.style.display = 'inline-block';
-        const d = new Date(parseInt(s.db_mtime, 10) * 1000);
-        dbPill.textContent = (s.db_label || 'Базы') + ': ' + d.toLocaleDateString('ru-RU', { day: '2-digit', month: 'short', year: 'numeric' });
-    } else {
-        dbPill.style.display = 'none';
-    }
+    // a failed call (rpcd restarting, session gone) says nothing about the core: keep what the panel shows
+    if (!s || s.error || typeof s.running !== 'boolean') return;
+    coreState.running = s.running;
+    if (s.sb_version) coreState.ver = s.sb_version;
+    renderCorePill();
+    renderDbPill(s);
 
     currentEnabled = !!s.running;
-    const btn = document.getElementById('btn-toggle');
-    if (!dirty) {
-        btn.textContent = currentEnabled ? '● Прокси активен' : '○ Прокси выключен';
-        btn.className = 'btn ' + (currentEnabled ? 'btn-success' : 'toggle-off');
-    }
+
+    // resources and the watchdog line: only while the tab is in front (a router is not a server)
+    let st = null;
+    const visible = document.visibilityState === 'visible';
+    if (visible) { st = await ubusCall("singbox", "get_stats"); renderResources(st); renderWatchdog(st); }
 
     const nodePill = document.getElementById('pill-node');
     if (currentEnabled) {
         try {
             const an = await ubusCall("singbox", "get_active_node");
-            if (an && an.node) {
-                nodePill.style.display = 'inline-block';
-                nodePill.textContent = 'Узел: ' + prettyNodeTag(an.node);
-            } else {
-                nodePill.style.display = 'none';
-            }
+            renderNodePill(an, st);
         } catch (e) {
-            nodePill.style.display = 'none';
+            setShown(nodePill, false);
         }
+        if (visible && document.getElementById('tab-nodes').classList.contains('active')) refreshNodeHealth();
     } else {
-        nodePill.style.display = 'none';
+        setShown(nodePill, false);
     }
 }
+
+// "Базы RuNF: ДД.ММ.ГГ" (modes 2 and 3) + a refresh button; the pill is hidden in mode 1 (no databases)
+function renderDbPill(s) {
+    const pill = document.getElementById('pill-db-mtime'), txt = document.getElementById('db-text');
+    const btn = document.getElementById('btn-db-refresh');
+    if (!s.db_label) { setShown(pill, false); return; }
+    setShown(pill, true);
+    if (s.db_mtime) {
+        const d = new Date(parseInt(s.db_mtime, 10) * 1000);
+        txt.textContent = s.db_label + ': ' + d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit' });
+        pill.title = 'Базы обновлены ' + d.toLocaleDateString('ru-RU', { day: '2-digit', month: 'long', year: 'numeric' });
+    } else {
+        txt.textContent = s.db_label + ': нет файла';
+        pill.title = 'Файл баз не найден - нажмите ⟳, чтобы скачать';
+    }
+    const busy = !!s.db_updating;
+    btn.disabled = busy;
+    btn.classList.toggle('spin', busy);
+    if (dbWasUpdating && !busy) {
+        showToast(s.db_result === 'error' ? 'Не удалось обновить базы (подробности - в логе)' : 'Базы обновлены');
+    }
+    dbWasUpdating = busy;
+}
+
+async function refreshDb(ev) {
+    if (ev) ev.stopPropagation();
+    const btn = document.getElementById('btn-db-refresh');
+    btn.disabled = true;
+    const r = await ubusCall("singbox", "update_rules");
+    if (!r || (r.status !== 'ok' && r.status !== 'running')) {
+        btn.disabled = false;
+        alert('Не удалось запустить обновление баз' + (r && typeof r.error === 'string' ? ': ' + r.error : ''));
+        return;
+    }
+    dbWasUpdating = true;
+    btn.classList.add('spin');
+    showToast('Обновление баз запущено');
+    updateStatus();
+}
+
+function fmtAge(sec) {
+    sec = Math.max(0, Math.round(sec));
+    return sec < 90 ? sec + ' с' : Math.round(sec / 60) + ' мин';
+}
+
+// "Выбран" is the urltest/selector choice, not proof that the node works: the pill turns amber when
+// the active node has no passing test, or when the watchdog's deep check failed recently.
+function pingClass(ms) { return ms <= 200 ? 'ping-good' : ms <= 400 ? 'ping-mid' : 'ping-bad'; }
+
+function renderNodePill(an, st) {
+    const pill = document.getElementById('pill-node');
+    const tag = (an && an.node) || '';
+    if (tag !== activeNodeTag) { activeNodeTag = tag; renderProbeCells(); }
+    if (!an || !an.node) { setShown(pill, false); return; }
+    const delay = Number(an.delay) || 0;
+    const ded = (an.ded && an.ded.node) ? an.ded : null;
+    // "<tag> · <ping>" for one node; "ping" is coloured by pingClass, a node whose last urltest failed shows ✕
+    const addPart = (node, ms, tested) => {
+        pill.appendChild(document.createTextNode(prettyNodeTag(node)));
+        if (ms) {
+            pill.appendChild(document.createTextNode(' · '));
+            const sp = document.createElement('span');
+            sp.className = pingClass(ms); sp.textContent = ms + ' мс';
+            pill.appendChild(sp);
+        } else if (tested) {
+            pill.appendChild(document.createTextNode(' · ✕'));
+        }
+    };
+    const mainTested = !!an.auto && an.node !== 'direct';
+    const dedDelay = ded ? (Number(ded.delay) || 0) : 0;
+    let warn = '';
+    if (ded) { if ((mainTested && !delay) || !dedDelay) warn = 'нет теста'; }
+    else if (mainTested && !delay) warn = 'нет теста';
+    const wd = st && st.wd;
+    if (!warn && wd && wd.ok === '0' && st.now && st.now - Number(wd.ts) < 600) warn = 'HTTPS не прошёл';
+    setShown(pill, true);
+    pill.textContent = '';
+    if (ded) {
+        // main pool / dedicated group: "main · ping / dedicated · ping"
+        addPart(an.node, delay, mainTested);
+        pill.appendChild(document.createTextNode(' / '));
+        addPart(ded.node, dedDelay, true);
+        if (warn === 'HTTPS не прошёл') pill.appendChild(document.createTextNode(' ⚠ ' + warn));
+    } else {
+        pill.appendChild(document.createTextNode('Узел: '));
+        addPart(an.node, delay, false);
+        if (warn) pill.appendChild(document.createTextNode(' ⚠ ' + warn));
+    }
+    pill.className = 'status-pill' + (warn ? ' warn' : '');
+    const why = warn === 'HTTPS не прошёл' ? 'проверка Watchdog по HTTPS не пройдена' : 'нет успешного теста urltest';
+    pill.title = (ded ? 'Основной узел / узел выделенной группы (Dedicated). ' : '')
+        + (warn ? 'Нет подтверждения, что узел реально пропускает трафик (' + why + ')' : 'Последние тесты пройдены');
+}
+
+function renderResources(st) {
+    const p = document.getElementById('pill-res');
+    if (!st || !st.mem_total_kb) { setShown(p, false); return; }
+    const mb = kb => Math.round(kb / 1024);
+    const used = st.mem_total_kb - (st.mem_avail_kb ?? st.mem_total_kb);
+    // "RSS sing-box: xx/xxx МБ": resident memory of the core / all RAM of the router (no CPU: it is not shown any more)
+    p.textContent = 'RSS sing-box: ' + (st.sb_rss_kb ? mb(st.sb_rss_kb) : '—') + '/' + mb(st.mem_total_kb) + ' МБ';
+    p.className = 'status-pill' + (used / st.mem_total_kb > 0.9 ? ' warn' : '');
+    p.title = 'Память процесса sing-box (RSS) / вся ОЗУ роутера. Занято в системе (без кэша): '
+        + mb(used) + ' из ' + mb(st.mem_total_kb) + ' МБ';
+    setShown(p, true);
+}
+
+function renderWatchdog(st) {
+    const el = document.getElementById('wd-status');
+    if (!el) return;
+    const wd = st && st.wd;
+    if (!document.getElementById('cfg-watchdog').checked) { el.textContent = ''; return; }
+    if (!wd || !wd.ts || wd.ts === '0') { el.textContent = 'Watchdog ещё не делал проверок (первая — через ~1 мин после старта)'; return; }
+    let t = (wd.ok === '1' ? '✓ ' : '✕ ') + 'проверка ' + fmtAge(st.now - Number(wd.ts)) + ' назад'
+          + (wd.ok === '1' ? ' (' + Math.round(Number(wd.bytes) / 1024) + ' КБ)' : '');
+    // the last action (switch / return to auto / "no working node") is history, not the current state:
+    // shown only while it is fresh and its time is known (it used to print "NaN мин назад" and a stale failure next to a ✓)
+    const age = st.now - Number(wd.action_ts);
+    if (wd.action && Number.isFinite(age) && age >= 0 && age < 900) t += ' · ' + wd.action + ' (' + fmtAge(age) + ' назад)';
+    el.textContent = t;
+}
+
+// Status column of the nodes table: delay of the last passing urltest, or ✕ when there is none
+async function refreshNodeHealth() {
+    const h = await ubusCall("singbox", "get_node_health");
+    const known = h && h.nodes && !Array.isArray(h.nodes) ? h.nodes : {};
+    document.querySelectorAll('#nodes-table td.node-health').forEach(td => {
+        const e = known[td.dataset.tag];
+        td.className = 'node-health';
+        td.title = '';
+        if (e && e.delay) {
+            td.classList.add(pingClass(e.delay));   // the same scale as the ping in the header pill
+            td.textContent = e.delay + ' мс';
+            const age = h.now && Date.parse(e.time) ? ' · тест ' + fmtAge(h.now - Date.parse(e.time) / 1000) + ' назад' : '';
+            td.title = 'Последний успешный тест' + age;
+        } else if (e && e.fail) {
+            td.classList.add('bad');
+            td.textContent = '✕';
+            td.title = 'Нет успешного теста';
+        } else {
+            td.textContent = '—';
+        }
+    });
+}
+
+const DED_BADGE = ' <span class="sub-badge" style="color:#f59e0b" title="Dedicated: узел вне общего пула, получает только трафик правил с действием Dedicated">DED</span>';
+const DED_TITLE = 'Dedicated: узел выводится из общего пула (Proxy, автовыбор, Watchdog) и получает только трафик правил с действием Dedicated. Таких узлов может быть несколько - они образуют свою группу с автовыбором. Нельзя отметить последний узел общего пула';
 
 function prettyNodeTag(tag) {
     if (tag === 'direct') return 'Прямое соединение';
@@ -623,12 +882,35 @@ function maskServer(s) {
     return s;
 }
 
+// true when the saved config has at least one enabled node: the compiler builds nothing without one, so
+// starting a fresh install would only end in "Reload failed". Unknown (the call failed): let the core decide.
+async function hasActiveNodes() {
+    const cfg = await ubusCall("singbox", "get_config");
+    if (!cfg || cfg.error) return true;
+    return Object.values(cfg.nodes || {}).some(n => n.enabled !== "0") || (cfg.sub_nodes || []).some(n => n._sub_off !== "1");
+}
+
+// Click on the dot of the sing-box pill in the header: start / stop the core. Unsaved edits of the form are not
+// touched (they stay in it until "Сохранить изменения").
 async function toggleEnabled() {
-    const newVal = currentEnabled ? "0" : "1";
-    await ubusCall("singbox", "set_settings", { settings: { enabled: newVal } });
-    await ubusCall("singbox", "apply");
-    dirty = false;
-    await updateStatus();
+    if (coreState.busy || corePoll) return;
+    const turnOn = !coreState.running;
+    coreState.busy = turnOn ? 'запуск…' : 'остановка…';
+    renderCorePill();
+    try {
+        if (turnOn && !(await hasActiveNodes())) {
+            alert('Нет активных узлов. Добавьте узел или подписку на вкладке «Узлы и Подписки» и включите хотя бы один узел, затем запустите ядро.');
+            return;
+        }
+        const r = await ubusCall("singbox", "set_settings", { settings: { enabled: turnOn ? "1" : "0" } });
+        if (r && r.error) { alert('Ошибка: ' + errText(r, 'не удалось изменить состояние ядра')); return; }
+        const a = await ubusCall("singbox", "apply");
+        if (a && a.error) alert('Ошибка: ' + errText(a, 'не удалось применить'));
+    } finally {
+        coreState.busy = '';
+        await updateStatus();
+        renderCorePill();
+    }
 }
 
 async function checkConnectivity() {
@@ -637,7 +919,7 @@ async function checkConnectivity() {
     btn.textContent = 'Проверка...'; btn.disabled = true;
     try {
         const r = await ubusCall("singbox", "check_connectivity");
-        alert(r.reachable ? `rutracker.org доступен (HTTP ${r.http_code})` : `rutracker.org недоступен (код: ${r.http_code || 'нет ответа'})`);
+        alert(r.reachable ? `Связь через активный узел есть (${r.target}, HTTP ${r.http_code})` : `Через активный узел нет связи (${r.target}: ${r.http_code || 'нет ответа'})`);
     } catch(e) { alert('Ошибка проверки: ' + e); }
     btn.textContent = orig; btn.disabled = false;
 }
@@ -664,56 +946,58 @@ async function loadLogContent() {
 
 async function showLog() {
     if (await loadLogContent()) {
-        document.getElementById('log-modal').style.display = 'flex';
+        setModal('log-modal', true);
     }
 }
 
 async function refreshLog() {
-    // Log doesn't push updates on its own — this just re-fetches get_log
-    // and replaces the content, modal stays open, scroll position resets
-    // to the top (new content, old scroll offset wouldn't mean anything).
     if (await loadLogContent()) {
         showToast('Лог обновлён');
     }
 }
 
 function closeLogModal() {
-    document.getElementById('log-modal').style.display = 'none';
+    setModal('log-modal', false);
 }
 
 async function copyLog() {
     const text = document.getElementById('log-content').textContent;
-    // navigator.clipboard requires a secure context (HTTPS/localhost) — this
-    // UI is served over plain HTTP on the LAN, the exact reason the "Share"
-    // button's clipboard write was removed in 0.10.4. Try it anyway (works
-    // if someone fronts the UI with HTTPS), then fall back to the legacy
-    // selection-based copy, which still works on http:// origins.
-    if (window.isSecureContext && navigator.clipboard) {
-        try {
-            await navigator.clipboard.writeText(text);
-            showToast('Лог скопирован в буфер');
-            return;
-        } catch (e) { /* fall through to legacy method */ }
-    }
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.focus(); ta.select();
-        const copied = document.execCommand('copy');
-        document.body.removeChild(ta);
-        if (copied) { showToast('Лог скопирован в буфер'); return; }
-    } catch (e) { /* ignore, fall through to manual instructions below */ }
-    alert('Не удалось скопировать автоматически — выделите текст в окне лога вручную (Ctrl+C).');
+    if (await copyText(text)) showToast('Лог скопирован в буфер');
+    else alert('Не удалось скопировать автоматически — выделите текст в окне лога вручную (Ctrl+C).');
 }
 
+// ── "Сохранить изменения": active (green) only while the form differs from what is saved ──
+// The fields of the "Параметры" form that the button writes. Settings that apply on the spot (node selection,
+// Watchdog, log level) are not part of it.
+const SETTINGS_FORM_FIELDS = ['cfg-route-mode', 'cfg-cron', 'cfg-dns-select', 'cfg-dns', 'cfg-local-dns-select', 'cfg-local-dns',
+                              'cfg-dns-remote-detour', 'cfg-gomem', 'cfg-gomem-mb'];
+let savedFormState = '';
+
+function settingsFormState() {
+    return JSON.stringify(SETTINGS_FORM_FIELDS.map(id => {
+        const el = document.getElementById(id);
+        return el.type === 'checkbox' ? el.checked : el.value;
+    }));
+}
+
+function updateSaveBtn() {
+    const btn = document.getElementById('btn-apply');
+    btn.disabled = !dirty;
+    btn.classList.toggle('btn-success', dirty);
+    btn.classList.toggle('btn-idle', !dirty);
+}
+
+// A field was edited: the form counts as changed only while it differs from the saved state (a value put back clears it)
 function markDirty() {
-    dirty = true;
-    const btn = document.getElementById('btn-toggle');
-    btn.textContent = '⚠ Изменения не применены';
-    btn.className = 'btn toggle-dirty';
+    dirty = settingsFormState() !== savedFormState;
+    updateSaveBtn();
+}
+
+// The form shows what is saved
+function markClean() {
+    savedFormState = settingsFormState();
+    dirty = false;
+    updateSaveBtn();
 }
 
 window.addEventListener('beforeunload', (e) => {
@@ -738,9 +1022,6 @@ function onDnsSelectChange(kind) {
 
 function applyRouteMode() {
     const mode = document.getElementById('cfg-route-mode').value;
-    const show = (mode === '3') ? '' : 'none';
-    document.getElementById('card-routing-rules').style.display = show;
-    document.getElementById('card-dns-rules').style.display = show;
     // Mode 1 ("everything via proxy") doesn't use geosite/geoip databases — nothing to update
     document.getElementById('cfg-cron-group').style.display = (mode === '1') ? 'none' : '';
 }
@@ -750,74 +1031,79 @@ function onRouteModeChange() {
     markDirty();
 }
 
-async function addDnsRule() {
-    const domain = document.getElementById('dns-rule-domain').value.trim();
-    const server = document.getElementById('dns-rule-server').value.trim();
-    const viaProxy = document.getElementById('dns-rule-via-proxy').checked;
-    if (!domain || !server) { alert('Заполните домены и DNS сервер'); return; }
-    const res = await ubusCall("singbox", "add_dns_rule", { rule: { domain, server, via_proxy: viaProxy } });
-    if (res.error) { alert('Ошибка: ' + res.error); return; }
-    document.getElementById('dns-rule-domain').value = '';
-    document.getElementById('dns-rule-server').value = '';
-    document.getElementById('dns-rule-via-proxy').checked = false;
-    await ubusCall("singbox", "apply");
-    loadData();
-    showToast('DNS-правило добавлено и применено');
+function setSpoilerCount(id, n) {
+    const el = document.getElementById(id);
+    el.textContent = n;
+    el.classList.toggle('has', n > 0);
 }
 
-async function deleteDnsRule(sec) {
-    if (!confirm('Удалить это DNS-правило?')) return;
-    await ubusCall("singbox", "del_dns_rule", { section: sec });
-    await ubusCall("singbox", "apply");
-    loadData();
-    showToast('DNS-правило удалено');
+function savedRouteMode(cfg) {
+    const m = cfg.main?.route_mode || "2";
+    return ["1", "2", "3"].includes(m) ? m : "2";
+}
+
+// The "Параметры" form from the saved config; afterwards the form counts as unchanged
+function fillSettingsForm(cfg) {
+    document.getElementById('cfg-route-mode').value = savedRouteMode(cfg);
+    document.getElementById('cfg-cron').value       = cfg.main?.cron_schedule || "0 4 * * 1";
+    setDnsSelectValue('dns',   cfg.main?.custom_dns || DEFAULT_UPSTREAM_DNS);
+    setDnsSelectValue('local', cfg.main?.local_dns  || DEFAULT_LOCAL_DNS);
+    document.getElementById('cfg-dns-remote-detour').checked = cfg.main?.dns_remote_detour === "proxy";
+    {   // GOMEMLIMIT: a value set by hand and absent from the list still shows up
+        const rawG = cfg.main?.gomemlimit;   // never set: on by default (75 MiB); an explicit "0" is off
+        const g = (rawG === undefined || rawG === '') ? 75 : (parseInt(rawG, 10) || 0), sel = document.getElementById('cfg-gomem-mb');
+        if (g >= 32 && ![...sel.options].some(o => o.value === String(g))) sel.add(new Option(g + ' МиБ', String(g)));
+        document.getElementById('cfg-gomem').checked = g >= 32;
+        if (g >= 32) sel.value = String(g);
+        renderGomem();
+    }
+    applyRouteMode();
+    markClean();
+}
+
+// Controls that apply the moment they change (node selection, Watchdog, log level): always show the saved value
+function fillLiveControls(cfg) {
+    document.getElementById('cfg-node-mode').value = ['failover', 'round_robin'].includes(cfg.main?.node_mode) ? cfg.main.node_mode : 'least_test';
+    document.getElementById('cfg-watchdog').checked = cfg.main?.watchdog !== "0";   // on by default
+    document.getElementById('cfg-log-level').value = ['trace','debug','warn','error','fatal','panic'].includes(cfg.main?.log_level) ? cfg.main.log_level : 'info';
 }
 
 async function loadData() {
     const cfg = await ubusCall("singbox", "get_config");
     if (cfg.error) return;
 
-    let routeMode = cfg.main?.route_mode || "3";
-    if (!["1","2","3"].includes(routeMode)) routeMode = "3";
-    loadedRouteMode = routeMode;
-    document.getElementById('cfg-route-mode').value  = routeMode;
-    document.getElementById('cfg-cron').value       = cfg.main?.cron_schedule || "0 4 * * 1";
+    loadedRouteMode = savedRouteMode(cfg);
     {   // schedule hand-edited in crontab and absent from the list still shows up
         const sel = document.getElementById('cfg-sub-cron'), v = cfg.sub_cron || 'disable';
         if (![...sel.options].some(o => o.value === v)) sel.add(new Option(v, v));
         sel.value = v;
     }
-
-    setDnsSelectValue('dns',   cfg.main?.custom_dns || "https://dns.cloudflare.com/dns-query");
-    setDnsSelectValue('local', cfg.main?.local_dns  || "tcp://1.1.1.1");
-    document.getElementById('cfg-dns-remote-detour').value = cfg.main?.dns_remote_detour || "direct";
-    document.getElementById('cfg-block-quic').checked = (cfg.main?.block_quic ?? "1") !== "0";
+    // a refresh caused by another action (a toggled node, a new rule) must not throw away unsaved edits of the form
+    if (!dirty) fillSettingsForm(cfg);
+    fillLiveControls(cfg);
     applyRouteMode();
 
     let rHtml = '';
     Object.entries(cfg.custom_rules || {}).forEach(([sec, r]) => {
         if (!r.outbound) return;
-        const badgeColor = r.outbound === 'proxy' ? 'color:var(--accent); background:rgba(37,99,235,0.1)' : 'color:var(--success); background:rgba(16,185,129,0.1)';
-        rHtml += `<tr><td>${esc(r.source) || 'Все (LAN)'}</td><td style="word-break:break-all">${esc(r.domain) || '—'}</td><td>${esc(r.ip) || '—'}</td>
+        const badgeColor = r.outbound === 'proxy' ? 'color:var(--accent); background:rgba(37,99,235,0.1)'
+            : r.outbound === 'dedicated' ? 'color:#f59e0b; background:rgba(245,158,11,0.12)'
+            : r.outbound === 'reject' ? 'color:var(--danger); background:rgba(239,68,68,0.12)'
+            : 'color:var(--success); background:rgba(16,185,129,0.1)';
+        rHtml += `<tr><td>${esc(r.source) || 'Все (LAN)'}</td><td style="word-break:break-all">${esc(r.domain) || '—'}</td><td>${esc(r.ip) || '—'}</td><td>${r.protocol === 'bittorrent' ? 'BitTorrent' : '—'}</td>
             <td><span style="padding:4px 8px; border-radius:4px; font-size:.8rem; font-weight:600; ${badgeColor}">${r.outbound.toUpperCase()}</span></td>
             <td class="col-actions"><button class="btn btn-danger" style="padding:4px 10px" onclick="deleteItem('${esc(sec)}', true)">×</button></td></tr>`;
     });
-    document.querySelector('#rules-table tbody').innerHTML = rHtml || '<tr><td colspan="5" style="color:#64748b; text-align:center;">Нет исключений. Работают системные правила.</td></tr>';
+    setSpoilerCount('count-rules', Object.values(cfg.custom_rules || {}).filter(r => r.outbound).length);
+    document.querySelector('#rules-table tbody').innerHTML = rHtml || '<tr><td colspan="6" style="color:#64748b; text-align:center;">Нет исключений. Работают системные правила.</td></tr>';
 
     let hostsHtml = '';
     Object.entries(cfg.hosts || {}).forEach(([sec, h]) => {
         hostsHtml += `<tr><td style="word-break:break-all">${esc(h.domain)}</td><td>${esc(h.ip)}</td>
             <td class="col-actions"><button class="btn btn-danger" style="padding:4px 10px" onclick="deleteHost('${esc(sec)}')">×</button></td></tr>`;
     });
+    setSpoilerCount('count-hosts', Object.keys(cfg.hosts || {}).length);
     document.querySelector('#hosts-table tbody').innerHTML = hostsHtml || '<tr><td colspan="3" style="color:#64748b; text-align:center;">Нет записей</td></tr>';
-
-    let dnsRuleHtml = '';
-    Object.entries(cfg.dns_rules || {}).forEach(([sec, r]) => {
-        dnsRuleHtml += `<tr><td style="word-break:break-all">${esc(r.domain)}</td><td style="word-break:break-all">${esc(r.server)}</td>
-            <td>${r.via_proxy === "1" ? "да" : "нет"}</td>
-            <td class="col-actions"><button class="btn btn-danger" style="padding:4px 10px" onclick="deleteDnsRule('${esc(sec)}')">×</button></td></tr>`;
-    });
-    document.querySelector('#dns-rules-table tbody').innerHTML = dnsRuleHtml || '<tr><td colspan="4" style="color:#64748b; text-align:center;">Нет DNS-правил для отдельных доменов</td></tr>';
 
     subUrls = {};
     const subCounts = {};
@@ -833,13 +1119,17 @@ async function loadData() {
     document.querySelector('#sub-table tbody').innerHTML = subHtml || '<tr><td colspan="4" style="color:#64748b">Нет подписок</td></tr>';
 
     let nodeHtml = '';
+    let dedicatedCount = 0;   // enabled nodes with the "Rules only" flag: the "Dedicated" rule action needs at least one
     Object.entries(cfg.nodes || {}).forEach(([sec, n]) => {
         const isOff = n.enabled === "0";
+        const isDed = n.dedicated === "1";
+        if (isDed && !isOff) dedicatedCount++;
         const nodeDataJson = JSON.stringify(n).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
         nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}">
-            <td>${esc(prettyNodeTag(n.tag))}</td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td>
+            <td>${esc(prettyNodeTag(n.tag))}${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
             <td class="col-actions"><div class="row-actions">
                 <button class="btn btn-sm ${isOff ? 'toggle-off' : 'btn-success'}" title="${isOff ? 'Узел отключён' : 'Узел активен'}" onclick="toggleNode('${esc(sec)}','${isOff ? '1' : '0'}')">${isOff ? '○ Выкл' : '● Вкл'}</button>
+                <button class="btn btn-sm ${isDed ? 'btn-success' : 'toggle-off'}" title="${DED_TITLE}" onclick="toggleNodeDedicated('${esc(sec)}','${isDed ? '0' : '1'}')">${isDed ? '● Dedicated' : '○ Dedicated'}</button>
                 <button class="btn btn-sm" data-sec="${esc(sec)}" data-node="${nodeDataJson}" onclick="openEditModal(this)">✎</button>
                 <button class="btn btn-sm" onclick="shareNode('${esc(sec)}')" title="Поделиться">⇧</button>
                 <button class="btn btn-sm btn-danger" onclick="deleteItem('${esc(sec)}')" title="Удалить">×</button>
@@ -847,15 +1137,30 @@ async function loadData() {
     });
     (cfg.sub_nodes || []).forEach(n => {
         const isOff = n._sub_off === "1";
+        const isDed = n._sub_ded === "1";
+        if (isDed && !isOff) dedicatedCount++;
         const ids = `data-sub="${esc(n._subscription)}" data-tag="${esc(n.tag)}"`;
-        nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}"><td>${esc(prettyNodeTag(n.tag))} <span class="sub-badge">${esc(n._sub_label)}</span></td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td>
+        nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}"><td>${esc(prettyNodeTag(n.tag))} <span class="sub-badge">${esc(n._sub_label)}</span>${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
             <td class="col-actions"><div class="row-actions">
                 <button class="btn btn-sm ${isOff ? 'toggle-off' : 'btn-success'}" ${ids} data-val="${isOff ? '1' : '0'}" title="${isOff ? 'Узел отключён' : 'Узел активен'}" onclick="toggleSubNode(this)">${isOff ? '○ Выкл' : '● Вкл'}</button>
+                <button class="btn btn-sm ${isDed ? 'btn-success' : 'toggle-off'}" ${ids} data-ded="${isDed ? '0' : '1'}" title="${DED_TITLE}" onclick="toggleSubDedicated(this)">${isDed ? '● Dedicated' : '○ Dedicated'}</button>
                 <button class="btn btn-sm" ${ids} onclick="shareSubNode(this)" title="Поделиться">⇧</button>
             </div></td></tr>`;
     });
-    document.querySelector('#nodes-table tbody').innerHTML = nodeHtml || '<tr><td colspan="5" style="color:#64748b">Нет узлов</td></tr>';
+    document.querySelector('#nodes-table tbody').innerHTML = nodeHtml || '<tr><td colspan="7" style="color:#64748b">Нет узлов</td></tr>';
+    updateDedicatedOption(dedicatedCount);
+    renderProbeCells();
+    loadProbe();
     updateStatus();
+}
+
+// "Dedicated" in the rule action selector: available only while at least one enabled node has the flag
+function updateDedicatedOption(count) {
+    const opt = document.getElementById('rule-opt-dedicated'), sel = document.getElementById('rule-outbound');
+    if (!opt || !sel) return;
+    opt.disabled = count < 1;
+    opt.title = count < 1 ? 'Нет узлов с флагом «Dedicated»' : '';
+    if (count < 1 && sel.value === 'dedicated') sel.value = 'proxy';
 }
 
 function showToast(msg) {
@@ -873,19 +1178,25 @@ function showToast(msg) {
 }
 
 // Geosite category list for autocompleting the "Domains" field (see addUserRule).
-// Static, current as of the 0.10.5 release — checked against the
-// MetaCubeX/meta-rules-dat repo (sing branch, geo/geosite/*.srs). Not
-// exhaustive and doesn't need to be: if a category isn't in the list, its
-// exact name can still be entered manually — the .srs is downloaded on
-// saving the rule either way (see rpcd add_rule); these are just shortcuts
-// for common cases. Update as needed before each release.
+// Source of the files: runetfreedom/russia-v2ray-rules-dat (release branch,
+// sing-box/rule-set-geosite/*.srs) and nothing else - there is no fallback database, so only
+// categories of that set are offered. It holds everything of v2fly/domain-list-community
+// plus the Russian lists of the project (ru-blocked, ru-available-only-inside, refilter,
+// category-ads-all (its own, much larger than v2fly's), win-spy / win-update / win-extra).
+// Kept to what is useful in Russia: the ad list (for the Reject action), the Russian
+// lists, services that are blocked or limited there and those people route by hand.
+// Not exhaustive and doesn't need to be: if a category isn't in the list, its exact name
+// can still be entered manually - the .srs is downloaded on saving the rule either way
+// (see rpcd add_rule); these are just shortcuts. Update as needed before each release.
+// (ru-blocked-all and antifilter-download are left out on purpose: 700k+ domains do not fit a router's RAM.)
 const geositeCategories = [
-    'google', 'google-gemini', 'youtube', 'github', 'microsoft', 'onedrive', 'apple', 'applemusic',
+    'category-ads-all', 'category-ru', 'ru-blocked', 'ru-available-only-inside', 'refilter',
+    'win-spy', 'win-update', 'win-extra',
+    'google', 'google-gemini', 'youtube', 'github', 'microsoft', 'onedrive', 'apple', 'icloud',
     'netflix', 'spotify', 'twitch', 'twitter', 'tiktok', 'telegram', 'discord', 'reddit', 'facebook',
-    'instagram', 'whatsapp', 'amazon', 'openai', 'pixiv', 'bilibili', 'biliintl', 'ehentai', 'bahamut',
-    'abema', 'steam', 'epicgames', 'disney', 'dropbox', 'icloud', 'cloudflare', 'linkedin', 'category-ai-!cn',
-    'category-games', 'category-scholar-!cn', 'category-social-media-!cn', 'category-porn', 'geolocation-!cn',
-    'private', 'tracker', 'proxy', 'proxymedia', 'cn'
+    'instagram', 'whatsapp', 'signal', 'viber', 'amazon', 'openai', 'steam', 'epicgames', 'disney',
+    'dropbox', 'cloudflare', 'linkedin', 'yandex', 'category-ai-!cn', 'category-games',
+    'category-social-media-!cn', 'category-porn', 'private'
 ];
 
 function hideSuggest(inputId) {
@@ -911,18 +1222,87 @@ function pickCategory(inputId, cat) {
     input.focus();
 }
 
+// Client-side check of the "Источник" field; same grammar as validate.source_list on the router
+// (rpcd and the compiler check it again). Returns an error text or '' when the field is fine.
+function isIPv4(s) {
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
+    return !!m && m.slice(1).every(o => Number(o) <= 255);
+}
+function isIPv6Strict(s) {
+    if (!/^[0-9a-fA-F:]+$/.test(s) || !s.includes(':') || s.includes(':::')) return false;
+    const dc = (s.match(/::/g) || []).length;
+    if (dc > 1) return false;
+    const g = s.split(':').filter(x => x.length);
+    if (g.some(x => x.length > 4)) return false;
+    if (dc === 1) return g.length <= 7;
+    if (s.startsWith(':') || s.endsWith(':')) return false;
+    return g.length === 8;
+}
+function portSpecError(spec, entry) {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(spec);
+    if (!m) return `"${entry}": порт должен быть числом или диапазоном (80 или 1000-2000)`;
+    const a = Number(m[1]), b = m[2] === undefined ? null : Number(m[2]);
+    if (a < 1 || a > 65535 || (b !== null && (b < 1 || b > 65535))) return `"${entry}": порт вне диапазона 1-65535`;
+    if (b !== null && a > b) return `"${entry}": начало диапазона портов больше конца`;
+    return '';
+}
+function sourceEntryError(tok) {
+    if (tok[0] === '[') {
+        const m = /^\[([^\]]*)\](.*)$/.exec(tok);
+        if (!m) return `"${tok}": нет закрывающей скобки ]`;
+        if (!isIPv6Strict(m[1])) return `"${tok}": в скобках должен быть IPv6-адрес`;
+        if (m[2] === '') return `"${tok}": после [IPv6] нужен порт ([адрес]:порт); адрес без порта пишется без скобок`;
+        if (m[2][0] !== ':') return `"${tok}": после ] ожидается :порт`;
+        return portSpecError(m[2].slice(1), tok);
+    }
+    const ncolon = (tok.match(/:/g) || []).length;
+    if (ncolon <= 1) {
+        const i = tok.indexOf(':');
+        const host = i < 0 ? tok : tok.slice(0, i), spec = i < 0 ? null : tok.slice(i + 1);
+        if (host === '') return portSpecError(spec ?? '', tok);
+        const j = host.indexOf('/');
+        const ip = j < 0 ? host : host.slice(0, j), mask = j < 0 ? null : host.slice(j + 1);
+        if (!isIPv4(ip)) return `"${tok}": не похоже на IPv4-адрес`;
+        if (mask !== null) {
+            if (!/^\d+$/.test(mask) || Number(mask) > 32) return `"${tok}": маска вне диапазона 0-32`;
+            if (spec !== null) return `"${tok}": маска и порт в одной записи не поддерживаются`;
+        }
+        return spec !== null ? portSpecError(spec, tok) : '';
+    }
+    const j = tok.indexOf('/');
+    const ip = j < 0 ? tok : tok.slice(0, j), mask = j < 0 ? null : tok.slice(j + 1);
+    if (!isIPv6Strict(ip)) return `"${tok}": не похоже на IPv6-адрес (IPv6 с портом пишется в скобках: [адрес]:порт)`;
+    if (mask !== null && (!/^\d+$/.test(mask) || Number(mask) > 128)) return `"${tok}": маска вне диапазона 0-128`;
+    return '';
+}
+function sourceListError(v) {
+    const s = String(v || '').trim();
+    if (!s) return '';
+    for (const chunk of s.split(',')) {
+        const c = chunk.trim();
+        if (!c) return 'пустая запись в списке (лишняя запятая)';
+        for (const tok of c.split(/\s+/)) {
+            const e = sourceEntryError(tok);
+            if (e) return e;
+        }
+    }
+    return '';
+}
+
 async function addUserRule() {
     const source = document.getElementById('rule-source').value.trim(), domain = document.getElementById('rule-domain').value.trim(), ip = document.getElementById('rule-ip').value.trim();
-    if (!source && !domain && !ip) { alert("Укажите хотя бы одно условие."); return; }
-    const res = await ubusCall("singbox", "add_rule", { rule: { source, domain, ip, outbound: document.getElementById('rule-outbound').value } });
-    if (res.error) {
-        alert('Ошибка: ' + res.error);
-    } else {
+    const bt = document.getElementById('rule-bt').checked;
+    if (!source && !domain && !ip && !bt) { alert("Укажите хотя бы одно условие."); return; }
+    const srcErr = sourceListError(source);
+    if (srcErr) { alert('Источник: ' + srcErr); return; }
+    const res = await ubusCall("singbox", "add_rule", { rule: { source, domain, ip, protocol: bt ? 'bittorrent' : '', outbound: document.getElementById('rule-outbound').value } });
+    if (!rpcFailed(res, 'запрос не выполнен')) {
         document.getElementById('rule-source').value = '';
         document.getElementById('rule-domain').value = '';
         document.getElementById('rule-ip').value = '';
-        await ubusCall("singbox", "apply");
-        loadData();
+        document.getElementById('rule-bt').checked = false;
+        await applyAndReload();
+        document.getElementById('spoiler-rules').open = true;
         showToast('Правило добавлено и применено');
     }
 }
@@ -936,33 +1316,64 @@ async function saveSettings() {
     if (document.getElementById('cfg-local-dns-select').value === '__custom__' && !localDnsVal) {
         alert('Укажите local DNS сервер'); return;
     }
-    const btn = document.getElementById('btn-apply'); btn.disabled = true; btn.textContent = 'Применяется...';
+    const btn = document.getElementById('btn-apply');
+    btn.disabled = true; btn.textContent = 'Сохраняется...';
     const newMode = document.getElementById('cfg-route-mode').value;
     const modeChanged = loadedRouteMode !== null && newMode !== loadedRouteMode;
     try {
         const setRes = await ubusCall("singbox", "set_settings", { settings: {
             route_mode: newMode,
             cron_schedule: document.getElementById('cfg-cron').value,
-            custom_dns: dnsVal || "https://dns.cloudflare.com/dns-query",
-            local_dns: localDnsVal || "tcp://1.1.1.1",
-            dns_remote_detour: document.getElementById('cfg-dns-remote-detour').value,
-            block_quic: document.getElementById('cfg-block-quic').checked ? "1" : "0"
+            custom_dns: dnsVal || DEFAULT_UPSTREAM_DNS,
+            local_dns: localDnsVal || DEFAULT_LOCAL_DNS,
+            dns_remote_detour: document.getElementById('cfg-dns-remote-detour').checked ? "proxy" : "direct",
+            gomemlimit: document.getElementById('cfg-gomem').checked ? document.getElementById('cfg-gomem-mb').value : "0"
         }});
-        if (setRes.error) { alert('Ошибка: ' + setRes.error); return; }
+        if (rpcFailed(setRes, 'запрос не выполнен')) return;
         const res = await ubusCall("singbox", "apply");
-        if (res.error) {
-            alert('Ошибка: ' + res.error);
-        } else if (modeChanged && newMode === '1') {
+        if (rpcFailed(res, 'запрос не выполнен')) return;
+        if (modeChanged && newMode === '1') {
             alert('Применено. Режим маршрутизации изменён.');
         } else if (modeChanged) {
             alert('Применено. Режим маршрутизации изменён — базы правил обновляются в фоне, конфигурация перечитается автоматически через 1–3 минуты.');
         } else {
             alert('Успешно применено!');
         }
-        dirty = false;
-        loadData();
+        dirty = false;     // the refresh below puts the saved values into the form and greys the button
+        await loadData();
+    } finally {
+        btn.textContent = 'Сохранить изменения';
+        updateSaveBtn();
+    }
+}
+
+// ── Settings that apply the moment they change: written, applied, confirmed with a toast. The control is
+// locked while the call runs; when it fails, the control goes back to the saved value (loadData) ──
+async function applyLive(el, settings, done) {
+    el.disabled = true;
+    try {
+        const r = await ubusCall("singbox", "set_settings", { settings });
+        if (rpcFailed(r, 'не удалось сохранить настройку', true)) { await loadData(); return; }
+        const a = await ubusCall("singbox", "apply");
+        if (rpcFailed(a, 'не удалось применить', true)) { await loadData(); return; }
+        showToast(done + (coreState.running ? '. Применено' : '. Сохранено, применится при запуске ядра'));
         updateStatus();
-    } finally { btn.disabled = false; btn.textContent = 'Применить конфигурацию'; }
+    } finally { el.disabled = false; }
+}
+
+function onNodeModeChange() {
+    const sel = document.getElementById('cfg-node-mode');
+    applyLive(sel, { node_mode: sel.value }, 'Выбор узла: «' + sel.selectedOptions[0].text.replace(/\s*\(дефолт\)$/, '') + '»');
+}
+
+function onWatchdogChange() {
+    const cb = document.getElementById('cfg-watchdog');
+    applyLive(cb, { watchdog: cb.checked ? '1' : '0' }, cb.checked ? 'Watchdog включён' : 'Watchdog выключен');
+}
+
+function onLogLevelChange() {
+    const sel = document.getElementById('cfg-log-level');
+    applyLive(sel, { log_level: sel.value }, 'Уровень логирования: ' + sel.value);
 }
 
 async function setSubCron() {
@@ -970,7 +1381,7 @@ async function setSubCron() {
     const res = await ubusCall("singbox", "set_sub_cron", { schedule });
     // when ubus refuses (e.g. missing ACL rights) the reply is an array with a status code, not an object with "error": treat it as a failure
     if (res.error || res.status !== 'ok') {
-        alert('Ошибка: ' + (typeof res.error === 'string' ? res.error : 'не удалось сохранить расписание'));
+        alert('Ошибка: ' + errText(res, 'не удалось сохранить расписание'));
         loadData(); return;
     }
     if (schedule === 'disable') { showToast('Автообновление подписок отключено'); return; }
@@ -982,13 +1393,14 @@ async function addSubscription() {
     const label = prompt('Имя подписки:'); if (!label) return;
     const url = prompt('URL подписки:'); if (!url) return;
     const res = await ubusCall("singbox", "add_subscription", { label, url });
-    if (!res.error) loadData(); else alert('Ошибка: ' + res.error);
+    if (!res.error) loadData(); else alert('Ошибка: ' + errText(res, 'запрос не выполнен'));
 }
 
-// Copies text to the clipboard (navigator.clipboard needs a secure context; on http:// fall back to execCommand)
+// Copies text to the clipboard (navigator.clipboard needs a secure context, and the panel is served over
+// plain http:// on the LAN, hence the execCommand fallback)
 async function copyText(text) {
     if (window.isSecureContext && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* пробуем запасной способ */ }
+        try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall back to execCommand */ }
     }
     try {
         const ta = document.createElement('textarea');
@@ -1044,20 +1456,40 @@ async function addHost() {
     const domain = document.getElementById('host-domain').value.trim(), ip = document.getElementById('host-ip').value.trim();
     if (!domain || !ip) { alert('Укажите домен и IP.'); return; }
     const res = await ubusCall("singbox", "add_host", { host: { domain, ip } });
-    if (res.error) { alert('Ошибка: ' + res.error); return; }
+    if (rpcFailed(res, 'запрос не выполнен')) return;
     document.getElementById('host-domain').value = '';
     document.getElementById('host-ip').value = '';
-    await ubusCall("singbox", "apply");
-    loadData();
+    await applyAndReload();
+    document.getElementById('spoiler-hosts').open = true;
     showToast('Запись добавлена и применена');
+}
+
+// Import of a hosts-format file ("<IP> <name> [<name> ...]", "#" comments). The router validates every
+// line (rpcd import_hosts): good lines are added, duplicates and invalid lines are skipped and reported.
+async function importHostsFile(ev) {
+    const inp = ev.target, f = inp.files && inp.files[0];
+    inp.value = '';
+    if (!f) return;
+    if (f.size > 262144) { alert('Файл больше 256 КБ'); return; }
+    let text;
+    try { text = await f.text(); } catch (e) { alert('Не удалось прочитать файл'); return; }
+    if (text.includes('\u0000')) { alert('Это не текстовый файл hosts'); return; }
+    if (!text.trim()) { alert('Файл пустой'); return; }
+    const res = await ubusCall("singbox", "import_hosts", { text });
+    if (!res || res.error) { alert('Ошибка: ' + errText(res, 'нет ответа')); return; }
+    if (res.added > 0) await applyAndReload(); else await loadData();
+    document.getElementById('spoiler-hosts').open = true;
+    showToast(`Hosts: добавлено ${res.added}, дубликатов ${res.duplicates}, пропущено ${res.invalid}`);
+    if (res.invalid > 0 && res.errors && res.errors.length) {
+        alert('Пропущено строк: ' + res.invalid + (res.invalid > res.errors.length ? ' (показаны первые ' + res.errors.length + ')' : '') + '\n' + res.errors.join('\n'));
+    }
 }
 
 async function deleteHost(sec) {
     if (!confirm('Удалить запись?')) return;
     const res = await ubusCall("singbox", "del_host", { section: sec });
-    if (res.error) { alert('Ошибка удаления: ' + res.error); return; }
-    await ubusCall("singbox", "apply");
-    loadData();
+    if (res.error) { alert('Ошибка удаления: ' + errText(res, 'запрос не выполнен')); return; }
+    await applyAndReload();
     showToast('Запись удалена');
 }
 
@@ -1068,130 +1500,121 @@ async function deleteItem(sec, isRule = false) {
     const res = await ubusCall("singbox", method, { section: sec });
 
     if (res.error) {
-        alert('Ошибка удаления: ' + res.error);
+        alert('Ошибка удаления: ' + errText(res, 'запрос не выполнен'));
         return;
     }
-    await ubusCall("singbox", "apply");
-    loadData();
+    await applyAndReload();
     showToast(isRule ? 'Правило удалено' : 'Узел удалён');
 }
 
-// ── Universal import: .vpn (JSON) & .conf (INI) ──
-async function importVpnFile(e) {
-    const file = e.target.files[0];
-    if (!file) return;
-    e.target.value = '';
+// ── Import of nodes: one dialog for links (vless:// hy2:// hysteria2:// vpn://), Amnezia / WireGuard / WARP
+// configs (.vpn JSON, .conf / INI text) and any number of files. Every builder returns a node object
+// or throws an Error with the reason; nothing is written until runImport() sends the nodes to the router. ──
+
+// vpn:// link, raw base64 .vpn, .vpn JSON or WireGuard-style INI text (AmneziaWG / WireGuard / WARP) → node
+async function parseVpnPayload(raw) {
+    let text = '';
+    const rawText = String(raw).trim().replace(/^vpn:\/\//i, '');
+
+    // 1. base64url → base64 + Zlib/raw-deflate decompression (standard Amnezia .vpn)
+    let b64 = rawText.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    while (b64.length % 4) b64 += '=';
 
     try {
-                let text = '';
-                const rawText = (await file.text()).trim().replace(/^vpn:\/\//, '');
-
-                // 1. base64url → base64 + Zlib/raw-deflate decompression (standard Amnezia .vpn)
-                let b64 = rawText.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-                while (b64.length % 4) b64 += '=';
-
-                try {
-                        const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).slice(4);
-                        const ds  = new DecompressionStream('deflate');
-                        text = await new Response(new Blob([bin]).stream().pipeThrough(ds)).text();
-                } catch {
-                        try {
-                                const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).slice(4);
-                                const ds  = new DecompressionStream('deflate-raw');
-                                text = await new Response(new Blob([bin]).stream().pipeThrough(ds)).text();
-                        } catch {
-                                text = rawText;
-                        }
-                }
-
-                let node = null;
-
-        // 2. Try parsing as JSON (.vpn format)
+        const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).slice(4);
+        const ds  = new DecompressionStream('deflate');
+        text = await new Response(new Blob([bin]).stream().pipeThrough(ds)).text();
+    } catch {
         try {
-            const data = JSON.parse(text);
-            let container = null;
-            if (Array.isArray(data.containers)) {
-                container = data.containers.find(c => ['amnezia-awg', 'amnezia-awg2', 'amneziawg', 'awg'].includes(c.container));
-            } else if (data.containers) {
-                container = data.containers['amnezia-awg2'] || data.containers['amnezia-awg'] || data.containers.amneziawg || data.containers.awg;
-            }
-            if (!container) throw new Error('Контейнер AmneziaWG не найден');
-            // in Amnezia 2.x exports, the actual config lives in a nested .awg object,
-            // not in the container itself
-            const awg = container.awg || container;
-            // last_config arrives as JSON serialized into a string (not an object) —
-            // needs its own JSON.parse, or every field inside would be undefined
-            let lc = {};
-            if (typeof awg.last_config === 'string') {
-                try { lc = JSON.parse(awg.last_config); } catch { lc = {}; }
-            } else if (awg.last_config && typeof awg.last_config === 'object') {
-                lc = awg.last_config;
-            }
+            const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).slice(4);
+            const ds  = new DecompressionStream('deflate-raw');
+            text = await new Response(new Blob([bin]).stream().pipeThrough(ds)).text();
+        } catch {
+            text = rawText;
+        }
+    }
 
-            node = {
-                type: 'amneziawg', tag: 'Amnezia_' + (awg.awg_port || awg.port || 'AWG'),
-                server: data.hostName || lc.host || data.last_config?.host || data.host || prompt('IP сервера не найден. Введите вручную:', ''),
-                server_port: String(awg.awg_port || awg.port || 443),
-                private_key: lc.client_priv_key || awg.awg_private_key || awg.priv_key,
-                peer_public_key: lc.server_pub_key || awg.awg_public_key || awg.pub_key,
-                local_address: lc.client_ip || awg.awg_ip || awg.client_ip || '10.8.0.2/32',
-                jc: String(awg.Jc || parseInt(awg.junkPacketCount) || 0),
-                                jmin: String(awg.Jmin || parseInt(awg.junkPacketMinSize) || 0), jmax: String(awg.Jmax || parseInt(awg.junkPacketMaxSize) || 0),
-                s1: String(awg.S1 || parseInt(awg.initPacketJunkSize) || 0), s2: String(awg.S2 || parseInt(awg.responsePacketJunkSize) || 0), s3: String(awg.S3 || 0), s4: String(awg.S4 || 0),
-                h1: String(awg.H1 || parseInt(awg.initPacketMagicHeader) || 0), h2: String(awg.H2 || parseInt(awg.responsePacketMagicHeader) || 0),
-                h3: String(awg.H3 || parseInt(awg.underloadPacketMagicHeader) || 0), h4: String(awg.H4 || parseInt(awg.transportPacketMagicHeader) || 0),
-                pre_shared_key: lc.psk_key || lc.psk || lc.preshared_key || lc.pre_shared_key || awg.psk || ''
-            };
-            // AWG 2.x/3.x exports also keep the full client .conf text in last_config.config; it is
-            // the source for what the flat awg.* object lacks (S3/S4, I1-I5, MTU, all AWG 3.x fields)
-            const iniText = typeof lc.config === 'string' ? lc.config : '';
-            if (iniText.includes('[Interface]')) {
-                const c = parseIniKeys(iniText);
-                ['jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5', 'mtu']
-                    .forEach(k => { if (c[k]) node[k] = c[k]; });
-                if (!node.pre_shared_key && c.presharedkey) node.pre_shared_key = c.presharedkey;
-                Object.assign(node, awg3FromConf(c));
-            }
-        } catch (jsonError) {
-            // 3. If JSON parsing fails, try parsing as WireGuard/AWG's text .conf (INI) format
-            if (text.includes('[Interface]') && text.includes('[Peer]')) {
-                const conf = parseIniKeys(text);
+    let node = null;
 
-                // host:port, [v6]:port or host (WARP: engage.cloudflareclient.com:2408)
-                const em = (conf.endpoint || '').match(/^\[?([^\]]+?)\]?(?::(\d+))?$/);
-                const endpoint = em ? [em[1], em[2]] : [];
-                const isWarp = /cloudflare/i.test(endpoint[0] || '');
-                node = {
-                    type: 'amneziawg', tag: (isWarp ? 'WARP_' : 'AWG_Conf_') + (endpoint[1] || '443'),
-                    server: endpoint[0] || prompt('IP сервера не найден. Введите:', ''),
-                    server_port: endpoint[1] || '443', private_key: conf.privatekey, peer_public_key: conf.publickey,
-                    local_address: conf.address || '10.8.0.2/32',
-                    jc: String(conf.jc || 0),
-                    jmin: String(conf.jmin || 0), jmax: String(conf.jmax || 0),
-                    s1: String(conf.s1 || 0), s2: String(conf.s2 || 0),
-                    s3: String(conf.s3 || 0), s4: String(conf.s4 || 0),
-                    h1: conf.h1 || '', h2: conf.h2 || '', h3: conf.h3 || '', h4: conf.h4 || '',
-                    pre_shared_key: conf.presharedkey || ''
-                };
-                if (conf.mtu) node.mtu = conf.mtu;
-                for (let i = 1; i <= 5; i++) if (conf['i' + i]) node['i' + i] = conf['i' + i];
-                Object.assign(node, awg3FromConf(conf));
-            } else {
-                throw new Error("Неподдерживаемый формат файла. Ожидается .vpn (JSON) или .conf (INI)");
-            }
+    // 2. Try parsing as JSON (.vpn format)
+    try {
+        const data = JSON.parse(text);
+        let container = null;
+        if (Array.isArray(data.containers)) {
+            container = data.containers.find(c => ['amnezia-awg', 'amnezia-awg2', 'amneziawg', 'awg'].includes(c.container));
+        } else if (data.containers) {
+            container = data.containers['amnezia-awg2'] || data.containers['amnezia-awg'] || data.containers.amneziawg || data.containers.awg;
+        }
+        if (!container) throw new Error('Контейнер AmneziaWG не найден');
+        // in Amnezia 2.x exports, the actual config lives in a nested .awg object,
+        // not in the container itself
+        const awg = container.awg || container;
+        // last_config arrives as JSON serialized into a string (not an object) —
+        // needs its own JSON.parse, or every field inside would be undefined
+        let lc = {};
+        if (typeof awg.last_config === 'string') {
+            try { lc = JSON.parse(awg.last_config); } catch { lc = {}; }
+        } else if (awg.last_config && typeof awg.last_config === 'object') {
+            lc = awg.last_config;
         }
 
-        if (!node || !node.server) throw new Error('IP сервера не указан');
-        if (!node.private_key) throw new Error('Приватный ключ не найден');
+        node = {
+            type: 'amneziawg', tag: 'Amnezia_' + (awg.awg_port || awg.port || 'AWG'),
+            server: data.hostName || lc.host || data.last_config?.host || data.host || prompt('IP сервера не найден. Введите вручную:', ''),
+            server_port: String(awg.awg_port || awg.port || 443),
+            private_key: lc.client_priv_key || awg.awg_private_key || awg.priv_key,
+            peer_public_key: lc.server_pub_key || awg.awg_public_key || awg.pub_key,
+            local_address: lc.client_ip || awg.awg_ip || awg.client_ip || '10.8.0.2/32',
+            jc: String(awg.Jc || parseInt(awg.junkPacketCount) || 0),
+            jmin: String(awg.Jmin || parseInt(awg.junkPacketMinSize) || 0), jmax: String(awg.Jmax || parseInt(awg.junkPacketMaxSize) || 0),
+            s1: String(awg.S1 || parseInt(awg.initPacketJunkSize) || 0), s2: String(awg.S2 || parseInt(awg.responsePacketJunkSize) || 0), s3: String(awg.S3 || 0), s4: String(awg.S4 || 0),
+            h1: String(awg.H1 || parseInt(awg.initPacketMagicHeader) || 0), h2: String(awg.H2 || parseInt(awg.responsePacketMagicHeader) || 0),
+            h3: String(awg.H3 || parseInt(awg.underloadPacketMagicHeader) || 0), h4: String(awg.H4 || parseInt(awg.transportPacketMagicHeader) || 0),
+            pre_shared_key: lc.psk_key || lc.psk || lc.preshared_key || lc.pre_shared_key || awg.psk || ''
+        };
+        // AWG 2.x/3.x exports also keep the full client .conf text in last_config.config; it is
+        // the source for what the flat awg.* object lacks (S3/S4, I1-I5, MTU, all AWG 3.x fields)
+        const iniText = typeof lc.config === 'string' ? lc.config : '';
+        if (iniText.includes('[Interface]')) {
+            const c = parseIniKeys(iniText);
+            ['jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5', 'mtu']
+            .forEach(k => { if (c[k]) node[k] = c[k]; });
+            if (!node.pre_shared_key && c.presharedkey) node.pre_shared_key = c.presharedkey;
+            Object.assign(node, awg3FromConf(c));
+        }
+    } catch (jsonError) {
+        // 3. If JSON parsing fails, try parsing as WireGuard/AWG's text .conf (INI) format
+        if (text.includes('[Interface]') && text.includes('[Peer]')) {
+            const conf = parseIniKeys(text);
 
-        const res = await ubusCall("singbox", "add_node", { node });
-        if (res.error) throw new Error('Ошибка записи в роутер: ' + res.error);
-
-        alert('Профиль успешно импортирован!');
-        loadData();
-    } catch(err) {
-        alert('Ошибка импорта: ' + err.message);
+            // host:port, [v6]:port or host (WARP: engage.cloudflareclient.com:2408)
+            const em = (conf.endpoint || '').match(/^\[?([^\]]+?)\]?(?::(\d+))?$/);
+            const endpoint = em ? [em[1], em[2]] : [];
+            const isWarp = /cloudflare/i.test(endpoint[0] || '');
+            node = {
+                type: 'amneziawg', tag: (isWarp ? 'WARP_' : 'AWG_Conf_') + (endpoint[1] || '443'),
+                server: endpoint[0] || prompt('IP сервера не найден. Введите:', ''),
+                server_port: endpoint[1] || '443', private_key: conf.privatekey, peer_public_key: conf.publickey,
+                local_address: conf.address || '10.8.0.2/32',
+                jc: String(conf.jc || 0),
+                jmin: String(conf.jmin || 0), jmax: String(conf.jmax || 0),
+                s1: String(conf.s1 || 0), s2: String(conf.s2 || 0),
+                s3: String(conf.s3 || 0), s4: String(conf.s4 || 0),
+                h1: conf.h1 || '', h2: conf.h2 || '', h3: conf.h3 || '', h4: conf.h4 || '',
+                pre_shared_key: conf.presharedkey || ''
+            };
+            if (conf.mtu) node.mtu = conf.mtu;
+            for (let i = 1; i <= 5; i++) if (conf['i' + i]) node['i' + i] = conf['i' + i];
+            Object.assign(node, awg3FromConf(conf));
+        } else {
+            throw new Error("Неподдерживаемый формат. Ожидается ссылка vpn://, .vpn (JSON) или конфиг .conf (INI)");
+        }
     }
+
+
+    if (!node || !node.server) throw new Error('IP сервера не указан');
+    if (!node.private_key) throw new Error('Приватный ключ не найден');
+    return node;
 }
 
 // Show the Gecko fields only when gecko obfuscation is selected
@@ -1218,58 +1641,254 @@ function parseHy2Ports(list, what) {
     return out;
 }
 
-// ── Hysteria2 URI parser: hysteria2://[auth@]host[:port[,ranges]]/?obfs=salamander|gecko&obfs-password=..&sni=..&insecure=1&mport=..#name ──
-async function importHy2Uri(uri) {
-    const m = uri.match(/^(?:hysteria2|hy2):\/\/(?:([^@\/?#]*)@)?(\[[^\]]+\]|[^:\/?#,]+)(?::([\d,\-]+))?\/?(?:\?([^#]*))?(?:#(.*))?$/i);
-    if (!m) { alert("Неверный формат ссылки hysteria2://"); return; }
-    try {
-        const dec = v => { try { return decodeURIComponent(v); } catch { return v; } };
-        const params = new URLSearchParams(m[4] || '');
-        const host = m[2].replace(/^\[|\]$/g, '');
-        // port: "443", multi-port "443,5000-6000" (spec) and/or ?mport=20000-50000
-        const specPorts = parseHy2Ports(m[3], 'Порт');
-        const ranges = parseHy2Ports(specPorts.join(',') + ',' + (params.get('mport') || ''), 'mport');
-        const hopping = ranges.some(r => r.includes('-')) || ranges.length > 1;
-        const obfs = (params.get('obfs') || '').toLowerCase();
-        if (obfs && obfs !== 'salamander' && obfs !== 'gecko') throw new Error('Обфускация "' + obfs + '" не поддерживается (salamander, gecko)');
+// ── The sing-box pill of the header (same look as the databases pill): [dot] sing-box <version> [⟳]. The dot is
+// the control of the core (see .core-dot): a click starts / stops it. Colour and shape show the state: green
+// circle = runs, green ring = stopped. The ⟳ checks for a core
+// update (when a newer core exists the ⟳ is underlined and the next click on it starts the update;
+// singbox-core-update does the work, this only starts it) ──
+let corePoll = null;
+const coreState = { running: false, ver: '', latest: null, busy: '' };
 
-        const node = {
-            type: 'hysteria2',
-            tag: dec(m[5] || '') || `Hy2_${host}`,
-            server: host,
-            server_port: (specPorts.find(r => !r.includes('-')) || ranges[0] || '443').split('-')[0],
-            password: dec(m[1] || ''),
-            sni: params.get('sni') || params.get('peer') || '',
-            insecure: ['1', 'true'].some(v => params.get('insecure') === v || params.get('allowInsecure') === v) ? '1' : ''
-        };
-        if (hopping) node.server_ports = ranges.join(',');
-        if (obfs) {
-            node.obfs = obfs;
-            node.obfs_password = params.get('obfs-password') || '';
-            if (!node.obfs_password) throw new Error('Не указан obfs-password для ' + obfs);
-        }
-        if (obfs === 'gecko') {
-            // optional packet size window (keys as in the mihomo/hysteria URI), the core defaults to 512..1200
-            const size = k => {
-                const v = (params.get(k) || '').trim();
-                if (!v) return '';
-                if (!/^\d+$/.test(v) || +v < 1 || +v > 65535) throw new Error(k + ': ожидается целое число 1-65535');
-                return String(+v);
-            };
-            const mn = size('obfs-min-packet-size'), mx = size('obfs-max-packet-size');
-            if (mn && mx && +mn > +mx) throw new Error('obfs-min-packet-size больше obfs-max-packet-size');
-            if (mn) node.obfs_min_packet_size = mn;
-            if (mx) node.obfs_max_packet_size = mx;
-        }
-        if (!node.password) throw new Error('В ссылке нет пароля (auth)');
+function renderCorePill() {
+    const dot = document.getElementById('core-dot'), txt = document.getElementById('core-text');
+    const btn = document.getElementById('btn-core-refresh');
+    const busy = !!coreState.busy;
+    let t = 'sing-box ' + (coreState.ver || '…');
+    let title = coreState.running ? 'Ядро работает. Нажмите, чтобы остановить' : 'Ядро остановлено. Нажмите, чтобы запустить';
+    if (busy) { t = 'sing-box: ' + coreState.busy; title = 'Идёт операция с ядром'; }
+    else if (coreState.latest) { t += ' → ' + coreState.latest; }
+    txt.textContent = t;
+    dot.className = 'core-dot ' + (coreState.running ? 'on' : 'off') + (busy ? ' busy' : '');
+    dot.title = title; dot.setAttribute('aria-label', title);
+    dot.setAttribute('aria-busy', busy ? 'true' : 'false');
+    btn.title = coreState.latest ? 'Доступно обновление ядра. Нажмите ⟳, чтобы обновить (прокси будет перезапущен)' : 'Проверить обновление ядра';
+    btn.classList.toggle('has-update', !!coreState.latest && !busy);
+    btn.disabled = busy;
+    btn.classList.toggle('spin', busy && !!corePoll);
+}
 
-        const res = await ubusCall("singbox", "add_node", { node });
-        if (res.error) throw new Error(res.error);
-        alert("Hysteria2 узел успешно добавлен!");
-        loadData();
-    } catch (e) {
-        alert("Ошибка парсинга ссылки: " + e.message);
+function onCorePillClick(ev) {
+    if (corePoll || coreState.busy) return;
+    if (coreState.latest) startCoreUpdate(); else checkCoreUpdate();
+}
+
+async function checkCoreUpdate() {
+    coreState.busy = 'проверка…'; renderCorePill();
+    const r = await ubusCall("singbox", "core_update_check");
+    coreState.busy = ''; coreState.latest = null;
+    if (!r || !r.latest) {
+        renderCorePill();
+        alert(errText(r, 'Не удалось проверить обновление ядра'));
+        return;
     }
+    if (r.current) coreState.ver = r.current;
+    if (r.update) coreState.latest = r.latest;
+    else showToast('Установлена последняя версия: ' + (r.current || coreState.ver));
+    renderCorePill();
+}
+
+async function startCoreUpdate() {
+    if (!confirm('Обновить ядро до ' + coreState.latest + '? Прокси будет перезапущен. Если новое ядро не заработает, прежнее вернётся автоматически.')) return;
+    const r = await ubusCall("singbox", "core_update_start");
+    if (!r || r.status !== 'ok') { alert(errText(r, 'Не удалось запустить обновление')); return; }
+    coreState.latest = null;
+    pollCoreUpdate();
+}
+
+function pollCoreUpdate() {
+    if (corePoll) return;
+    const started = Date.now();
+    coreState.busy = 'обновление…'; renderCorePill();
+    corePoll = setInterval(async () => {
+        const s = await ubusCall("singbox", "core_update_status");
+        if (!s || !s.state) return;                      // a transient rpc failure while the core restarts
+        if (s.state === 'running' && Date.now() - started < 15 * 60 * 1000) {
+            coreState.busy = (s.step || 'обновление') + '…'; renderCorePill();
+            return;
+        }
+        clearInterval(corePoll); corePoll = null;
+        coreState.busy = '';
+        if (s.state === 'running') alert('Обновление ядра не завершилось за 15 минут. Подробности в логе.');
+        else if (s.state === 'done') showToast(s.msg || 'Ядро обновлено');
+        else alert(s.msg || 'Обновление ядра не удалось');
+        updateStatus();
+    }, 2000);
+}
+
+async function resumeCoreUpdate() {
+    const s = await ubusCall("singbox", "core_update_status");
+    if (s && s.state === 'running') pollCoreUpdate();
+}
+
+// ── GOMEMLIMIT (saved with "Сохранить изменения") ──
+function renderGomem() {
+    const on = document.getElementById('cfg-gomem').checked, sel = document.getElementById('cfg-gomem-mb');
+    sel.disabled = !on;
+    // below the usual RSS the GC would load the CPU all the time: the "i" and its text turn amber
+    const low = on && parseInt(sel.value, 10) < 70;
+    document.getElementById('gomem-hint').classList.toggle('warn', low);
+    document.getElementById('gomem-info-btn').classList.toggle('warn', low);
+}
+
+function onGomemChange() {
+    renderGomem();
+    markDirty();
+}
+
+// ── The "i" in a circle: shows / hides the text it controls; Esc or a click elsewhere closes it ──
+function closeInfoPops() {
+    document.querySelectorAll('.info-pop').forEach(p => { p.hidden = true; });
+    document.querySelectorAll('.info-btn').forEach(b => b.setAttribute('aria-expanded', 'false'));
+}
+
+function toggleInfo(btn) {
+    const pop = document.getElementById(btn.getAttribute('aria-controls'));
+    const open = pop.hidden;
+    closeInfoPops();
+    pop.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+document.addEventListener('click', e => { if (!e.target.closest('.info-wrap')) closeInfoPops(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeInfoPops(); });
+
+// ── Nodes table: country of the exit, "Seen as" (singbox-node-probe; started by hand) ──
+let probeData = null, probePoll = null;
+
+let activeNodeTag = '';
+
+// Colours of the "Seen as" cell fade to gray with the age of the result (FADE_MS = fully gray)
+const FADE_MS = 30 * 60 * 1000;
+const PROBE_RGB = { green: [16, 185, 129], red: [239, 68, 68], gray: [100, 116, 139] };
+
+// age in ms of a router timestamp (the router's clock may differ from the browser's: age is taken from
+// the router's "now" of the last status reply plus the time since it arrived)
+function probeAgeMs(ts) {
+    if (!ts || !probeData || !probeData.now) return 0;
+    return Math.max(0, (probeData.now - ts) * 1000 + (Date.now() - (probeData._at || Date.now())));
+}
+
+function fadeProbeCells() {
+    document.querySelectorAll('#nodes-table td.node-geo[data-ts]').forEach(td => {
+        const f = Math.min(1, probeAgeMs(Number(td.dataset.ts)) / FADE_MS), g = PROBE_RGB.gray;
+        td.querySelectorAll('span[data-c]').forEach(sp => {
+            const c = PROBE_RGB[sp.dataset.c];
+            sp.style.color = 'rgb(' + c.map((v, i) => Math.round(v + (g[i] - v) * f)).join(',') + ')';
+        });
+    });
+}
+
+function renderProbeCells() {
+    const nodes = (probeData && probeData.nodes && !Array.isArray(probeData.nodes)) ? probeData.nodes : {};
+    const lan = probeData && probeData.lan;    // client path of the node that was active, when nodes cannot be selected one by one
+    const home = probeData && probeData.home;
+    document.querySelectorAll('#nodes-table td.node-geo').forEach(td => {
+        const own = nodes[td.dataset.tag];
+        td.className = 'node-geo'; td.title = ''; td.textContent = '';
+        delete td.dataset.ts;
+        // what a client behind the router gets with THIS node selected (the same test sent the way the client's
+        // traffic goes: what 2ip.io / dnsleaktest.com show it); the node's own exit when that was not measured
+        const cl = (own && own.cl) || ((lan && lan.code && td.dataset.tag === activeNodeTag) ? lan : null);
+        const e = cl || own;
+        if (!e) { td.textContent = '—'; return; }
+        if (!cl && !e.ok) { td.classList.add('bad'); td.textContent = '✕'; td.title = 'Через узел не удалось получить ответ сервиса геолокации'; return; }
+        // ISO code of the country: RU red, any other country green
+        const sp = document.createElement('span');
+        sp.dataset.c = e.code === 'RU' ? 'red' : 'green';
+        sp.textContent = e.code;
+        td.appendChild(sp);
+        td.dataset.ts = String((own && own.ts) || (probeData && probeData.ts) || 0);
+        td.title = [
+            cl ? 'Так видит тестовый сервис клиент за роутером при этом узле (путь его трафика при текущем режиме)'
+               : (e.ded ? 'Выделенный узел: у него нет клиентского пути (трафик идёт только по правилам Dedicated), показан выход самого узла'
+                        : 'Выход через этот узел'),
+            'Выходной IP: ' + (e.ip || '?') + (e.asn ? ', AS' + e.asn : ''),
+            'Страна: ' + (e.country || e.code) + (e.src ? ' [' + e.src + ']' : ''),
+            home ? 'Роутер: ' + (home.ip || '?') + (home.asn ? ', AS' + home.asn : '') : '',
+            cl && own && own.ok ? 'Сам узел выходит в: ' + own.code : ''
+        ].filter(Boolean).join('\n');
+    });
+    fadeProbeCells();
+}
+
+function renderProbeStatus() {
+    const st = document.getElementById('probe-status'), btn = document.getElementById('btn-probe');
+    const running = probeData && probeData.state === 'running';
+    btn.disabled = !!running;
+    if (running) st.textContent = 'проверка ' + (probeData.done || 0) + '/' + (probeData.total || '…') + '…';
+    else if (probeData && probeData.state === 'error') st.textContent = probeData.msg || 'ошибка проверки';
+    else st.textContent = '';
+}
+
+async function loadProbe() {
+    const r = await ubusCall("singbox", "node_probe_status");
+    if (!r || !r.state || r.state === 'idle') { probeData = null; }
+    else {
+        const wasRunning = probeData && probeData.state === 'running';
+        probeData = r;
+        probeData._at = Date.now();
+        if (r.state === 'running' && !probePoll) probePoll = setInterval(loadProbe, 2000);
+        if (r.state !== 'running') {
+            if (probePoll) { clearInterval(probePoll); probePoll = null; }
+            if (wasRunning) showToast(r.state === 'error' ? (r.msg || 'Проверка прервана') : 'Проверка узлов завершена');
+        }
+    }
+    renderProbeCells(); renderProbeStatus();
+}
+
+async function startProbe() {
+    const r = await ubusCall("singbox", "node_probe_start");
+    if (!r || r.status !== 'ok') { alert(errText(r, 'Не удалось запустить проверку')); return; }
+    probeData = { ...(probeData || {}), state: 'running', done: 0, total: 0 };
+    renderProbeStatus();
+    if (!probePoll) probePoll = setInterval(loadProbe, 2000);
+}
+
+// ── Hysteria2 URI parser: hysteria2://[auth@]host[:port[,ranges]]/?obfs=salamander|gecko&obfs-password=..&sni=..&insecure=1&mport=..#name ──
+function buildHy2Node(uri) {
+    const m = uri.match(/^(?:hysteria2|hy2):\/\/(?:([^@\/?#]*)@)?(\[[^\]]+\]|[^:\/?#,]+)(?::([\d,\-]+))?\/?(?:\?([^#]*))?(?:#(.*))?$/i);
+    if (!m) throw new Error("Неверный формат ссылки hysteria2://");
+    const dec = v => { try { return decodeURIComponent(v); } catch { return v; } };
+    const params = new URLSearchParams(m[4] || '');
+    const host = m[2].replace(/^\[|\]$/g, '');
+    // port: "443", multi-port "443,5000-6000" (spec) and/or ?mport=20000-50000
+    const specPorts = parseHy2Ports(m[3], 'Порт');
+    const ranges = parseHy2Ports(specPorts.join(',') + ',' + (params.get('mport') || ''), 'mport');
+    const hopping = ranges.some(r => r.includes('-')) || ranges.length > 1;
+    const obfs = (params.get('obfs') || '').toLowerCase();
+    if (obfs && obfs !== 'salamander' && obfs !== 'gecko') throw new Error('Обфускация "' + obfs + '" не поддерживается (salamander, gecko)');
+
+    const node = {
+        type: 'hysteria2',
+        tag: dec(m[5] || '') || `Hy2_${host}`,
+        server: host,
+        server_port: (specPorts.find(r => !r.includes('-')) || ranges[0] || '443').split('-')[0],
+        password: dec(m[1] || ''),
+        sni: params.get('sni') || params.get('peer') || '',
+        insecure: ['1', 'true'].some(v => params.get('insecure') === v || params.get('allowInsecure') === v) ? '1' : ''
+    };
+    if (hopping) node.server_ports = ranges.join(',');
+    if (obfs) {
+        node.obfs = obfs;
+        node.obfs_password = params.get('obfs-password') || '';
+        if (!node.obfs_password) throw new Error('Не указан obfs-password для ' + obfs);
+    }
+    if (obfs === 'gecko') {
+        // optional packet size window (keys as in the mihomo/hysteria URI), the core defaults to 512..1200
+        const size = k => {
+            const v = (params.get(k) || '').trim();
+            if (!v) return '';
+            if (!/^\d+$/.test(v) || +v < 1 || +v > 65535) throw new Error(k + ': ожидается целое число 1-65535');
+            return String(+v);
+        };
+        const mn = size('obfs-min-packet-size'), mx = size('obfs-max-packet-size');
+        if (mn && mx && +mn > +mx) throw new Error('obfs-min-packet-size больше obfs-max-packet-size');
+        if (mn) node.obfs_min_packet_size = mn;
+        if (mx) node.obfs_max_packet_size = mx;
+    }
+    if (!node.password) throw new Error('В ссылке нет пароля (auth)');
+
+    return node;
 }
 
 // decodeURIComponent that does not throw on a bare % (e.g. in a node name like "100% fast")
@@ -1278,56 +1897,184 @@ function safeDecode(s) {
 }
 
 // ── VLESS URI parser ──
-async function importVlessUri() {
-    const uri = (prompt("Вставьте ссылку vless:// или hysteria2:// (hy2://):") || '').trim();
-    if (!uri) return;
-    if (/^(hysteria2|hy2):\/\//i.test(uri)) return importHy2Uri(uri);
-    if (!uri.startsWith("vless://")) { alert("Поддерживаются ссылки vless://, hysteria2:// и hy2://"); return; }
+function buildVlessNode(uri) {
+    const url = new URL(uri);
+    const params = new URLSearchParams(url.search);
+    const isGrpc = params.get("type") === "grpc";
 
+    const node = {
+        type: "vless",
+        tag: safeDecode(url.hash.substring(1)) || `VLESS_${url.hostname}`,
+        server: url.hostname,
+        server_port: url.port || "443",
+        uuid: url.username,
+        security: params.get("security") || "none",
+        sni: params.get("sni") || "",
+        pbk: params.get("pbk") || "",
+        sid: params.get("sid") || "",
+        transport: ["tcp", "raw"].includes(params.get("type")) ? "none" : (params.get("type") || "none"),
+        // URLSearchParams already decodes the values; a second decodeURIComponent corrupted the path.
+        // gRPC: the compiler takes service_name from path, while in the link it is called serviceName
+        path: params.get("path") || (isGrpc ? params.get("serviceName") : "") || "",
+        thost: params.get("host") || "",
+        mode: params.get("mode") || "",
+        flow: params.get("flow") || "",
+        encryption: (params.get("encryption") || "").replace(/^none$/i, "")
+    };
+
+    if (!node.server || !node.uuid) throw new Error("Неверный формат ссылки (нет IP или UUID)");
+    return node;
+}
+
+// One link / config → node (the kind is recognised by the start of the text)
+async function buildNodeFromText(text) {
+    const t = String(text).trim();
+    if (/^vless:\/\//i.test(t)) return buildVlessNode(t);
+    if (/^(hysteria2|hy2):\/\//i.test(t)) return buildHy2Node(t);
+    return parseVpnPayload(t);        // vpn:// link, raw .vpn text, JSON, INI
+}
+
+// A pasted text or a file → list of separate entries: links one per line, every [Interface] block of a
+// config is one entry. A text without a single recognised line (a .vpn file: base64 or JSON) is one entry.
+function splitImportText(text) {
+    const items = [];
+    let ini = null, recognised = false;
+    const flush = () => { if (ini !== null && ini.trim()) items.push(ini.trim()); ini = null; };
+    for (const line of String(text).split(/\r?\n/)) {
+        const t = line.trim();
+        if (/^(vless|hysteria2|hy2|vpn):\/\//i.test(t)) { flush(); items.push(t); recognised = true; }
+        else if (/^\[Interface\]/i.test(t)) { flush(); ini = t + '\n'; recognised = true; }
+        else if (ini !== null) ini += line + '\n';
+        else if (t) items.push(t);
+    }
+    flush();
+    const whole = String(text).trim();
+    return recognised ? items : (whole ? [whole] : []);
+}
+
+let importFiles = [];     // [{ name, text }] chosen in the dialog
+
+function openImportModal() {
+    importFiles = [];
+    document.getElementById('import-files').value = '';
+    document.getElementById('import-files-info').textContent = '';
+    document.getElementById('import-text').value = '';
+    setModal('import-modal', true);
+    pasteImportClipboard(false);
+}
+
+function closeImportModal() {
+    setModal('import-modal', false);
+}
+
+// Takes the clipboard into the text field. Automatically (on opening) only when it looks like something
+// importable and the field is empty; by the button always, with an explanation when the browser refuses.
+async function pasteImportClipboard(manual) {
+    const ta = document.getElementById('import-text');
     try {
-        const url = new URL(uri);
-        const params = new URLSearchParams(url.search);
-        const isGrpc = params.get("type") === "grpc";
-
-        const node = {
-            type: "vless",
-            tag: safeDecode(url.hash.substring(1)) || `VLESS_${url.hostname}`,
-            server: url.hostname,
-            server_port: url.port || "443",
-            uuid: url.username,
-            security: params.get("security") || "none",
-            sni: params.get("sni") || "",
-            pbk: params.get("pbk") || "",
-            sid: params.get("sid") || "",
-            transport: ["tcp", "raw"].includes(params.get("type")) ? "none" : (params.get("type") || "none"),
-            // URLSearchParams already decodes the values; a second decodeURIComponent corrupted the path.
-            // gRPC: the compiler takes service_name from path, while in the link it is called serviceName
-            path: params.get("path") || (isGrpc ? params.get("serviceName") : "") || "",
-            thost: params.get("host") || "",
-            mode: params.get("mode") || "",
-            flow: params.get("flow") || ""
-        };
-
-        if (!node.server || !node.uuid) throw new Error("Неверный формат ссылки (нет IP или UUID)");
-
-        const res = await ubusCall("singbox", "add_node", { node });
-        if (res.error) throw new Error(res.error);
-
-        alert("VLESS узел успешно добавлен!");
-        loadData();
+        const clip = (await navigator.clipboard.readText()) || '';
+        const looks = /^\s*(vless|hysteria2|hy2|vpn):\/\//im.test(clip) || /^\s*\[Interface\]/im.test(clip);
+        if (manual) {
+            if (!clip.trim()) { showToast('Буфер обмена пуст'); return; }
+            ta.value = (ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' : '') + clip;
+        } else if (looks && !ta.value.trim()) {
+            ta.value = clip;
+        }
     } catch (e) {
-        alert("Ошибка парсинга ссылки: " + e.message);
+        if (manual) alert('Браузер не дал прочитать буфер обмена: вставьте текст в поле вручную (Ctrl+V).');
     }
 }
+
+async function onImportFiles(e) {
+    const files = [...(e.target.files || [])];
+    importFiles = [];
+    for (const f of files) {
+        try { importFiles.push({ name: f.name, text: await f.text() }); }
+        catch (err) { alert('Не удалось прочитать файл ' + f.name); }
+    }
+    document.getElementById('import-files-info').textContent = importFiles.length
+        ? 'Файлов: ' + importFiles.length + ' (' + importFiles.map(f => f.name).join(', ') + ')' : '';
+}
+
+async function runImport() {
+    const entries = [];       // { label, text }
+    splitImportText(document.getElementById('import-text').value).forEach((t, i, all) => {
+        entries.push({ label: all.length > 1 ? 'запись ' + (i + 1) : 'введённый текст', text: t });
+    });
+    importFiles.forEach(f => splitImportText(f.text).forEach((t, i, all) => {
+        entries.push({ label: all.length > 1 ? f.name + ' (' + (i + 1) + ')' : f.name, text: t });
+    }));
+    if (!entries.length) { alert('Нечего импортировать: вставьте ссылки или конфиг, либо выберите файлы.'); return; }
+
+    const btn = document.getElementById('btn-import-go');
+    btn.disabled = true; btn.textContent = 'Импорт...';
+    const usedTags = new Set();
+    let ok = 0;
+    const fails = [];
+    try {
+        for (const en of entries) {
+            try {
+                const node = await buildNodeFromText(en.text);
+                // tags of one batch must differ (two WARP configs would both be "WARP_2408")
+                let tag = node.tag, n = 2;
+                while (usedTags.has(tag)) tag = node.tag + '_' + n++;
+                usedTags.add(tag); node.tag = tag;
+                const res = await ubusCall("singbox", "add_node", { node });
+                if (res.error) throw new Error(errText(res, 'ошибка записи в роутер'));
+                ok++;
+            } catch (err) {
+                fails.push(en.label + ': ' + err.message);
+            }
+        }
+    } finally {
+        btn.disabled = false; btn.textContent = 'Импортировать';
+    }
+    if (ok > 0) {
+        closeImportModal();
+        // saved and applied in one go: a running core restarts once for the whole batch, a stopped one is not touched
+        await applyAndReload();
+    }
+    if (fails.length) alert((ok ? 'Импортировано узлов: ' + ok + '. ' : '') + 'Не удалось (' + fails.length + '):\n' + fails.join('\n'));
+    else showToast('Импортировано узлов: ' + ok);
+}
 </script>
+<div id="import-modal" class="modal-overlay" style="display:none">
+    <div class="modal" style="width:640px">
+        <h3>Импорт узлов</h3>
+        <div style="color:#94a3b8;font-size:.85rem;margin-bottom:10px">Вставьте ссылки <b>vless://</b>, <b>hy2://</b> / <b>hysteria2://</b>, <b>vpn://</b> (Amnezia) - по одной в строке, или текст конфига AmneziaWG / WireGuard / <b>WARP</b> (с <code>[Interface]</code> и <code>[Peer]</code>). Либо выберите один или несколько файлов.</div>
+        <textarea id="import-text" rows="8" spellcheck="false" placeholder="vless://...&#10;hy2://...&#10;vpn://...&#10;[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;..." style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem"></textarea>
+        <input type="file" id="import-files" multiple style="display:none" accept=".vpn,.conf,.json,.txt,text/plain" onchange="onImportFiles(event)">
+        <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-muted" onclick="document.getElementById('import-files').click()">Выбрать файлы…</button>
+            <button class="btn btn-sm btn-muted" onclick="pasteImportClipboard(true)">Вставить из буфера</button>
+            <span id="import-files-info" style="color:#64748b;font-size:.8rem;word-break:break-all"></span>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-muted" onclick="closeImportModal()">Отмена</button>
+            <button class="btn btn-success" id="btn-import-go" onclick="runImport()">Импортировать</button>
+        </div>
+    </div>
+</div>
 <div id="log-modal" class="modal-overlay" style="display:none">
     <div class="modal" style="width:820px">
         <h3>Лог sing-box — 100 последних строк</h3>
         <pre id="log-content" style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px;max-height:60vh;overflow:auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem;line-height:1.4;white-space:pre-wrap;word-break:break-all"></pre>
         <div class="modal-footer">
-            <button class="btn" style="background:var(--border)" onclick="refreshLog()">Обновить</button>
-            <button class="btn" style="background:var(--border)" onclick="copyLog()">Скопировать в буфер</button>
-            <button class="btn" style="background:var(--border)" onclick="closeLogModal()">Закрыть</button>
+            <div class="inline-ctl" style="margin-right:auto">
+                <label for="cfg-log-level" title="Чем подробнее уровень (trace, debug), тем больше записей в логе и нагрузка на роутер; на слабых устройствах оставляйте info или выше. Изменение применяется сразу и перезапускает sing-box">Уровень логирования sing-box</label>
+                <select id="cfg-log-level" onchange="onLogLevelChange()">
+                    <option value="trace">trace</option>
+                    <option value="debug">debug</option>
+                    <option value="info">info (дефолт)</option>
+                    <option value="warn">warn</option>
+                    <option value="error">error</option>
+                    <option value="fatal">fatal</option>
+                    <option value="panic">panic</option>
+                </select>
+            </div>
+            <button class="btn btn-muted" onclick="refreshLog()">Обновить</button>
+            <button class="btn btn-muted" onclick="copyLog()">Скопировать в буфер</button>
+            <button class="btn btn-muted" onclick="closeLogModal()">Закрыть</button>
         </div>
     </div>
 </div>
@@ -1346,7 +2093,7 @@ async function importVlessUri() {
             </div>
             <div class="form-group"><label>SNI</label><input type="text" id="edit-sni"></div>
             <div class="form-group"><label>Transport</label>
-                <select id="edit-transport"><option value="none">none</option><option value="ws">ws</option><option value="grpc">grpc</option><option value="xhttp">xhttp</option></select>
+                <select id="edit-transport"><option value="none">none</option><option value="ws">ws</option><option value="grpc">grpc</option><option value="xhttp">xhttp</option><option value="http">http</option><option value="httpupgrade">httpupgrade</option></select>
             </div>
             <div class="form-group"><label>Path</label><input type="text" id="edit-path"></div>
             <div class="form-group"><label>Flow</label><input type="text" id="edit-flow" placeholder="xtls-rprx-vision"></div>
@@ -1403,7 +2150,7 @@ async function importVlessUri() {
             <div class="form-group"><label><input type="checkbox" id="edit-hy2-insecure"> Не проверять сертификат (insecure)</label></div>
         </div>
         <div class="modal-footer">
-            <button class="btn" style="background:var(--border)" onclick="closeEditModal()">Отмена</button>
+            <button class="btn btn-muted" onclick="closeEditModal()">Отмена</button>
             <button class="btn btn-success" onclick="saveEditNode()">Сохранить</button>
         </div>
     </div>

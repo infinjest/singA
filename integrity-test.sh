@@ -35,10 +35,17 @@ for f in \
     /usr/bin/sing-box \
     /usr/sbin/singbox-compiler \
     /usr/sbin/singbox-sub-updater \
+    /usr/sbin/singbox-watchdog \
+    /usr/sbin/singbox-core-update \
+    /usr/sbin/singbox-node-probe \
+    /usr/sbin/singbox-logtail \
+    /usr/lib/singbox/validate.lua \
+    /usr/lib/singbox/common.lua \
     /usr/libexec/rpcd/singbox \
     /etc/init.d/sing-box \
     /etc/sing-box/update-rules.sh \
     /www/singbox/singbox.html \
+    /www/singbox/logo.gif \
     /usr/share/rpcd/acl.d/singbox.json \
     /etc/config/singbox
 do
@@ -53,6 +60,9 @@ for f in \
     /usr/bin/sing-box \
     /usr/sbin/singbox-compiler \
     /usr/sbin/singbox-sub-updater \
+    /usr/sbin/singbox-watchdog \
+    /usr/sbin/singbox-core-update \
+    /usr/sbin/singbox-node-probe \
     /etc/init.d/sing-box \
     /etc/sing-box/update-rules.sh \
     /usr/libexec/rpcd/singbox
@@ -74,17 +84,31 @@ else
     fail "sing-box failed to execute"
 fi
 
-if luac -p /usr/sbin/singbox-compiler >/dev/null 2>&1; then
-    ok "singbox-compiler: valid Lua syntax"
+for f in /usr/sbin/singbox-compiler /usr/libexec/rpcd/singbox /usr/sbin/singbox-watchdog \
+         /usr/sbin/singbox-node-probe /usr/sbin/singbox-logtail \
+         /usr/lib/singbox/validate.lua /usr/lib/singbox/common.lua
+do
+    if luac -p "$f" >/dev/null 2>&1; then
+        ok "$f: valid Lua syntax"
+    else
+        fail "$f: Lua syntax error"
+    fi
+done
+
+if sh -n /usr/sbin/singbox-core-update >/dev/null 2>&1; then
+    ok "singbox-core-update: valid shell syntax"
 else
-    fail "singbox-compiler: Lua syntax error"
+    fail "singbox-core-update: shell syntax error"
 fi
 
-if luac -p /usr/libexec/rpcd/singbox >/dev/null 2>&1; then
-    ok "rpcd/singbox: valid Lua syntax"
-else
-    fail "rpcd/singbox: Lua syntax error"
-fi
+# every rpcd method the panel calls must be allowed by the ACL, or it fails with a bare "permission denied"
+for m in get_node_health get_stats update_rules core_update_status core_update_check core_update_start node_probe_start node_probe_status toggle_sub_dedicated import_hosts; do
+    if grep -q "\"$m\"" /usr/share/rpcd/acl.d/singbox.json 2>/dev/null; then
+        ok "ACL allows $m"
+    else
+        fail "ACL does not list $m (the panel would get permission denied)"
+    fi
+done
 
 if sh -n /usr/sbin/singbox-sub-updater >/dev/null 2>&1; then
     ok "singbox-sub-updater: valid shell syntax"
@@ -149,19 +173,32 @@ else
     fail "get_config missing custom_rules" "$RES"
 fi
 
-# get_config returns dns_rules key
-if echo "$RES" | grep -q "dns_rules"; then
-    ok "get_config returns dns_rules"
-else
-    fail "get_config missing dns_rules" "$RES"
-fi
-
 # add_node rejects empty input
 RES=$(ubus_call "add_node" '{"node":{}}')
 if echo "$RES" | grep -q "error"; then
     ok "add_node validates empty node"
 else
     fail "add_node accepted invalid node" "$RES"
+fi
+
+# subscriptions, settings and node fields are validated before anything is written
+RES=$(ubus_call "add_subscription" '{"label":"x","url":"ftp://example.com/sub"}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_subscription rejects a non-http(s) URL"
+else
+    fail "add_subscription accepted ftp:// URL" "$RES"
+fi
+RES=$(ubus_call "set_settings" '{"settings":{"route_mode":"9"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "set_settings rejects an unknown route_mode"
+else
+    fail "set_settings accepted route_mode=9" "$RES"
+fi
+RES=$(ubus_call "add_node" '{"node":{"tag":"t","type":"vless","server":"1.2.3.4","server_port":"443","uuid":"bad uuid"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_node rejects a malformed VLESS id"
+else
+    fail "add_node accepted a VLESS id with a space" "$RES"
 fi
 
 # add_rule rejects missing outbound
@@ -172,12 +209,32 @@ else
     fail "add_rule accepted rule without outbound" "$RES"
 fi
 
-# add_dns_rule rejects empty domain/server
-RES=$(ubus_call "add_dns_rule" '{"rule":{"domain":"","server":""}}')
+# add_rule: source syntax is validated (port range, IPv6 port without brackets), protocol is bittorrent only
+RES=$(ubus_call "add_rule" '{"rule":{"source":"1.1.1.1:70000","outbound":"direct"}}')
 if echo "$RES" | grep -q "error"; then
-    ok "add_dns_rule rejects empty domain/server"
+    ok "add_rule rejects a source port out of range"
 else
-    fail "add_dns_rule accepted empty domain/server" "$RES"
+    fail "add_rule accepted source port 70000" "$RES"
+fi
+RES=$(ubus_call "add_rule" '{"rule":{"source":"fd00::1:80-90","outbound":"direct"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_rule rejects an IPv6 source with a port and no brackets"
+else
+    fail "add_rule accepted fd00::1:80-90" "$RES"
+fi
+RES=$(ubus_call "add_rule" '{"rule":{"protocol":"http","outbound":"direct"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_rule rejects an unknown protocol"
+else
+    fail "add_rule accepted protocol http" "$RES"
+fi
+
+# import_hosts rejects an empty file
+RES=$(ubus_call "import_hosts" '{"text":""}')
+if echo "$RES" | grep -q "error"; then
+    ok "import_hosts rejects an empty file"
+else
+    fail "import_hosts accepted an empty file" "$RES"
 fi
 
 # add_rule rejects invalid outbound value
@@ -186,6 +243,23 @@ if echo "$RES" | grep -q "error"; then
     ok "add_rule validates outbound value"
 else
     fail "add_rule accepted invalid outbound" "$RES"
+fi
+
+# dedicated nodes (0.11.0): the flag of a subscription node needs an existing subscription
+RES=$(ubus_call "toggle_sub_dedicated" '{"subscription":"__no_such_sub__","tag":"x","dedicated":"1"}')
+if echo "$RES" | grep -q "error"; then
+    ok "toggle_sub_dedicated rejects an unknown subscription"
+else
+    fail "toggle_sub_dedicated accepted an unknown subscription" "$RES"
+fi
+
+# a rule may point at "dedicated": a rule with an invalid domain is refused for the DOMAIN, not for
+# the outbound (and nothing is written, so the test leaves no rule behind)
+RES=$(ubus_call "add_rule" '{"rule":{"domain":"bad domain!!","outbound":"dedicated"}}')
+if echo "$RES" | grep -q "outbound must be"; then
+    fail "add_rule rejects outbound=dedicated" "$RES"
+else
+    ok "add_rule accepts outbound=dedicated (the value passes the outbound check)"
 fi
 
 # ── 5. Compiler ───────────────────────────────────────────────────────────────
@@ -259,7 +333,7 @@ fi
 # ── 8. Blocklists ─────────────────────────────────────────────────────────────
 section "Blocklists"
 
-ROUTE_MODE=$(uci -q get singbox.main.route_mode 2>/dev/null || echo "3")
+ROUTE_MODE=$(uci -q get singbox.main.route_mode 2>/dev/null || echo "2")
 if [ "$ROUTE_MODE" = "3" ]; then
     for f in ru-blocked.srs geoip-ru-blocked.srs; do
         if [ -f "/etc/sing-box/$f" ] && [ -s "/etc/sing-box/$f" ]; then
@@ -269,17 +343,25 @@ if [ "$ROUTE_MODE" = "3" ]; then
             fail "$f missing or empty — run update-rules.sh"
         fi
     done
-    if [ -f "/etc/sing-box/geosite-ru.srs" ]; then
-        fail "geosite-ru.srs present alongside mode-3 files (should be removed)"
-    else
-        ok "geosite-ru.srs absent (correct for route_mode=3)"
-    fi
+    for f in geosite-ru.srs geoip-ru.srs; do
+        if [ -f "/etc/sing-box/$f" ]; then
+            fail "$f present alongside mode-3 files (should be removed)"
+        else
+            ok "$f absent (correct for route_mode=3)"
+        fi
+    done
 elif [ "$ROUTE_MODE" = "2" ]; then
     if [ -f "/etc/sing-box/geosite-ru.srs" ] && [ -s "/etc/sing-box/geosite-ru.srs" ]; then
         SIZE=$(wc -c < "/etc/sing-box/geosite-ru.srs")
         ok "geosite-ru.srs present (${SIZE} bytes)"
     else
         fail "geosite-ru.srs missing or empty — run update-rules.sh"
+    fi
+    if [ -f "/etc/sing-box/geoip-ru.srs" ] && [ -s "/etc/sing-box/geoip-ru.srs" ]; then
+        SIZE=$(wc -c < "/etc/sing-box/geoip-ru.srs")
+        ok "geoip-ru.srs present (${SIZE} bytes)"
+    else
+        fail "geoip-ru.srs missing or empty — run update-rules.sh"
     fi
     for f in ru-blocked.srs geoip-ru-blocked.srs; do
         if [ -f "/etc/sing-box/$f" ]; then
