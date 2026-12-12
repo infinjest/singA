@@ -195,6 +195,24 @@ local function core_version_line()
     return core_ver_line
 end
 
+-- NaiveProxy needs the core built with with_naive_outbound (the full core; the lean one has no cronet).
+-- The build tags are on the "Tags:" line of `sing-box version`; a core that prints none is trusted
+-- (`sing-box check` below has the last word), a core that prints tags without it is not.
+local core_has_naive
+local function naive_supported()
+    if core_has_naive == nil then
+        core_has_naive = true
+        local p = io.popen("/usr/bin/sing-box version 2>/dev/null")
+        if p then
+            local out = p:read("*a") or ""
+            p:close()
+            local tags = out:match("[Tt]ags:%s*([^\r\n]*)")
+            if tags and not (","..tags..","):find(",with_naive_outbound,", 1, true) then core_has_naive = false end
+        end
+    end
+    return core_has_naive
+end
+
 local core_has_gecko
 local function gecko_supported()
     if core_has_gecko == nil then
@@ -207,24 +225,32 @@ local function gecko_supported()
     return core_has_gecko
 end
 
--- Gecko obfuscation (Hysteria2) needs sing-box 1.14.0+. AmneziaWG 3.x needs sing-box-lx 1.14.0-lx.32+:
--- an older core makes `sing-box check` reject the unknown fields, so they are dropped with a warning.
--- Version strings look like "sing-box version 1.14.0-lx.35".
+-- Gecko obfuscation (Hysteria2) needs sing-box 1.14.0+. AmneziaWG 3.x and the MASQUE outbound (in its
+-- current vhttp / tls shape) need sing-box-lx 1.14.0-lx.32+: an older core makes `sing-box check` reject
+-- the unknown fields, so they are dropped (MASQUE: the node is skipped) with a warning.
+-- Version strings look like "sing-box version 1.14.0-lx.35"; an unknown or non-lx version is not treated
+-- as a problem (true), `sing-box check` below has the last word.
+local function lx_core_at_least(a0, b0, c0, lx0)
+    local a, b, c, lx = core_version_line():match("(%d+)%.(%d+)%.(%d+)%-lx%.(%d+)")
+    if not a then return true end
+    a, b, c, lx = tonumber(a), tonumber(b), tonumber(c), tonumber(lx)
+    -- lexicographic: (major, minor, patch, lx build) >= (a0, b0, c0, lx0)
+    if a ~= a0 then return a > a0 end
+    if b ~= b0 then return b > b0 end
+    if c ~= c0 then return c > c0 end
+    return lx >= lx0
+end
+
 local core_has_awg3
 local function awg3_supported()
-    if core_has_awg3 == nil then
-        core_has_awg3 = true
-        local a, b, c, lx = core_version_line():match("(%d+)%.(%d+)%.(%d+)%-lx%.(%d+)")
-        if a then
-            a, b, c, lx = tonumber(a), tonumber(b), tonumber(c), tonumber(lx)
-            -- lexicographic: (major, minor, patch, lx build) >= (1, 14, 0, 32)
-            if a ~= 1 then core_has_awg3 = a > 1
-            elseif b ~= 14 then core_has_awg3 = b > 14
-            elseif c ~= 0 then core_has_awg3 = c > 0
-            else core_has_awg3 = lx >= 32 end
-        end
-    end
+    if core_has_awg3 == nil then core_has_awg3 = lx_core_at_least(1, 14, 0, 32) end
     return core_has_awg3
+end
+
+local core_has_masque
+local function masque_supported()
+    if core_has_masque == nil then core_has_masque = lx_core_at_least(1, 14, 0, 32) end
+    return core_has_masque
 end
 
 -- "[2001:db8::1]" → "2001:db8::1": rpcd accepts both forms, sing-box wants the bare address
@@ -295,6 +321,22 @@ local function build_outbound(s, tag)
             end
         end
     end
+    if s.type == "naive" then
+        -- NaiveProxy (HTTP/2 or, with quic, HTTP/3 CONNECT). sing-box rejects unknown fields: no "multiplex".
+        -- "tls" is required; naive has no insecure / uTLS / reality knobs, only the server name.
+        -- Only TCP is carried (no udp_over_tcp: ordinary naive servers do not speak it).
+        o.multiplex = nil
+        if s.username and s.username ~= "" then o.username = s.username end
+        if s.password and s.password ~= "" then o.password = s.password end
+        if s.quic == "1" then o.quic = true end
+        if s.extra_headers and s.extra_headers ~= "" then
+            local hdrs, herr = validate.parse_extra_headers(s.extra_headers)
+            if hdrs then o.extra_headers = hdrs
+            else log_warn("invalid naive extra-headers ignored: " .. tostring(herr)) end
+        end
+        local sni = (s.sni and s.sni ~= "") and s.sni or bare_host(s.server)
+        o.tls = { enabled = true, server_name = sni }
+    end
     if s.type == "hysteria2" then
         -- sing-box rejects unknown fields: "multiplex" is not valid for hysteria2
         o.multiplex = nil
@@ -340,6 +382,30 @@ local function build_outbound(s, tag)
                 log_warn("invalid port hopping list ignored, the single port is used")
             end
         end
+    end
+    if s.type == "masque" then
+        -- Cloudflare WARP over MASQUE (CONNECT-IP, RFC 9484), sing-box-lx `masque` outbound. Only the
+        -- `cloudflare` profile is supported (it authenticates by pinning the endpoint key). Key material
+        -- comes from the WARP registration: peer_public_key is the endpoint's PKIX key, private_key our SEC1 key.
+        o.multiplex = nil      -- not a valid field of this outbound
+        o.profile     = "cloudflare"
+        o.private_key = s.private_key
+        o.public_key  = s.peer_public_key
+        -- local_address: tunnel-internal addresses (not the exit IP), one IPv4 and/or one IPv6
+        local raw = type(s.local_address) == "table" and table.concat(s.local_address, ",") or (s.local_address or "")
+        for addr in raw:gmatch("[^,%s]+") do
+            if addr:find(":") then
+                if not o.ipv6 then o.ipv6 = addr end
+            elseif not o.ip then
+                o.ip = addr
+            end
+        end
+        -- HTTP version carrying CONNECT-IP: h3 (QUIC) or h2 (TCP:443, for networks that filter UDP:443);
+        -- "auto" is the core default (h3 first, h2 when the QUIC handshake does not complete in 3 s)
+        if s.vhttp == "h3" or s.vhttp == "h2" then o.vhttp = s.vhttp end
+        -- fronting SNI: the endpoint is authenticated by its pinned key, so any neutral host works
+        if s.sni and s.sni ~= "" then o.tls = { server_name = s.sni } end
+        if tonumber(s.mtu) then o.mtu = tonumber(s.mtu) end
     end
     return o
 end
@@ -464,8 +530,18 @@ local node_count = 0
 -- One node (a UCI section or a subscription entry): WireGuard-family nodes are endpoints, the rest are
 -- outbounds. `prefix` is "node_" / "sub_"; the counter is shared, so numbering does not depend on the source.
 local function add_node(prefix, s, is_dedicated)
+    if s.type == "masque" and not masque_supported() then
+        log_warn("MASQUE node skipped, it needs sing-box-lx 1.14.0-lx.32 or newer: " .. tostring(s.tag))
+        return
+    end
     node_count = node_count + 1
     local t = prefix .. node_count .. "_" .. s.tag
+    -- a naive node on a core without NaiveProxy would fail `sing-box check` for the whole config:
+    -- leave it out (the number is spent, so the numbering of the others does not shift)
+    if s.type == "naive" and not naive_supported() then
+        log_warn("naive node skipped, this core has no NaiveProxy, install the full core: " .. tostring(s.tag))
+        return
+    end
     if s.type == "amneziawg" or s.type == "wireguard" then
         table.insert(sb.endpoints, build_endpoint(s, t))
     else
@@ -500,7 +576,8 @@ uci:foreach("singbox", "subscription", function(sub)
         end
     end
 end)
-if #all_tags == 0 then os.exit(1) end
+-- exit 2 = nothing to run (no enabled node): the init script stops a running core on it, any other failure leaves it as is
+if #all_tags == 0 then os.exit(2) end
 
 -- Every node flagged dedicated and the general pool is empty: proxy / proxy-auto / Watchdog would
 -- have nothing to work with (and the final route points at proxy). Ignore the flag, keep running.
@@ -544,9 +621,10 @@ local function urltest_group(tag, members)
     return g
 end
 
-if #proxy_tags > 1 then
-    -- With the watchdog on, the selector also lists every node so the watchdog can pin one
-    -- (Clash API PUT /proxies/proxy); otherwise it offers only the auto group, as before.
+-- The general pool is always behind a urltest group, even with a single node: urltest is what gives a node its
+-- ping / health history (table, header pill). With the watchdog on, the selector also lists every node so the
+-- watchdog can pin one (Clash API PUT /proxies/proxy); otherwise it offers only the auto group.
+do
     local sel = { "proxy-auto" }
     if watchdog_on then
         for _, t in ipairs(proxy_tags) do table.insert(sel, t) end
@@ -556,12 +634,6 @@ if #proxy_tags > 1 then
         type = "selector", tag = "proxy", outbounds = sel, default = "proxy-auto"
     })
     table.insert(sb.outbounds, 2, urltest_group("proxy-auto", proxy_tags))
-else
-    local sel_tags = copy_list(proxy_tags)
-    table.insert(sel_tags, "direct")
-    table.insert(sb.outbounds, 1, {
-        type = "selector", tag = "proxy", outbounds = sel_tags, default = sel_tags[1]
-    })
 end
 
 -- Group of the dedicated nodes: always urltest, even for a single node (urltest is what gives the

@@ -1,10 +1,20 @@
-name: Build lean sing-box-lx
+name: Build lean sing-box-lx and mirror the full release
 
-# Builds Leadaxe/sing-box-lx from source with only the build tags singA actually uses, instead of
-# re-publishing the upstream archive (its router build carries tailscale, acme, lxd, openvpn, naive/cronet,
-# cloudflared, usbip... ~70 MB unpacked, which does not fit on the flash of a small router).
+# Two releases of this repository per upstream tag, both downloaded by install.sh / singbox-core-update:
+#   lean (job "build")   built from source with only the build tags singA actually uses: the upstream router
+#                        build carries tailscale, acme, lxd, openvpn, naive/cronet, cloudflared, usbip...
+#                        ~75 MB unpacked, which does not fit on the flash of a small router. Tag
+#                        "<upstream tag>-singa-lean", the "latest" release (the default variant, and what
+#                        routers with older scripts look for).
+#   full (job "mirror", runs first)  the unchanged upstream router build (NaiveProxy included), re-published as
+#                        "<upstream tag>-full", never "latest". Routers derive its tag from the lean "latest" one.
+#                        The binary is upstream's, so it reports the bare version (without "-full").
+# The pair always exists for one upstream tag: the lean job runs only after the full one, from the tag it
+# resolved, so routers derive the full tag from the lean "latest" one (-singa-lean -> -full). The full job is
+# a mirror: it checks the upstream archive (checksum, arm64, static, version, NaiveProxy), not the build.
+# Each job prunes only its own kind of release.
 #
-# The release keeps the contract of singbox-core-update / install.sh:
+# The lean release keeps the contract of singbox-core-update / install.sh:
 #   tag  = the upstream tag + "-singa-lean" (v1.14.4-lx.36-singa-lean),
 #   asset = sing-box-<tag without v>-linux-arm64.tar.gz, a flat archive with the `sing-box` binary,
 #   SHA256SUMS next to it, "latest" = the newest build.
@@ -59,15 +69,19 @@ env:
 
 # one run at a time: two runs would race on publishing the same release
 concurrency:
-  group: build-lean-core
+  group: mirror-singbox
   cancel-in-progress: false
 
 jobs:
-  build:
-    # Native arm64 runner (free for public repositories only): the verify steps run the built binary directly,
-    # no qemu. On a private repo use a larger arm64 runner, or build on x86_64 and run the binary under qemu-user.
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+  # The full variant: the upstream archive is verified and re-published as it is (the binary is not touched),
+  # so that routers download both variants from this repository. Runs FIRST: the lean build is made from the
+  # same upstream tag only after this release exists, so "latest" (lean) always has its "-full" pair.
+  # This job never makes its release "latest" (make_latest: false) and checks that afterwards.
+  mirror:
+    runs-on: ubuntu-24.04-arm      # the binary is started to read its version and tags
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -92,13 +106,163 @@ jobs:
           esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "asset=sing-box-${TAG#v}-linux-arm64.tar.gz" >> "$GITHUB_OUTPUT"       # the upstream asset
+          # what is published: tag v1.14.9-lx.54-full, asset sing-box-1.14.9-lx.54-full-linux-arm64.tar.gz
+          echo "btag=${TAG}-full" >> "$GITHUB_OUTPUT"
+          echo "basset=sing-box-${TAG#v}-full-linux-arm64.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Check if already mirrored
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.btag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+          case "$STATUS" in
+            200|404) ;;
+            *) echo "::error::GitHub API answered HTTP ${STATUS} for the release lookup"; exit 1 ;;
+          esac
+          if [ "$STATUS" = "200" ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "mirror=false" >> "$GITHUB_OUTPUT"; echo "Release ${TAG} already exists, nothing to do"
+          else
+            echo "mirror=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and verify the upstream archive
+        id: fetch
+        if: steps.check.outputs.mirror == 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          VER: ${{ steps.upstream.outputs.ver }}
+          ASSET: ${{ steps.upstream.outputs.asset }}
+          OUT: ${{ steps.upstream.outputs.basset }}
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/${UPSTREAM}/releases/download/${TAG}"
+          mkdir -p up dist
+          curl -fsSL --retry 3 "${BASE}/${ASSET}" -o "up/${ASSET}"
+          # the checksum is verified when upstream publishes one
+          if curl -fsSL "${BASE}/SHA256SUMS" -o up/SHA256SUMS 2>/dev/null; then
+            WANT=$(awk -v a="${ASSET}" '$2 == a || $2 == "*" a { print $1; exit }' up/SHA256SUMS)
+            if [ -n "$WANT" ]; then
+              [ "$(sha256sum "up/${ASSET}" | cut -d' ' -f1)" = "$WANT" ] \
+                || { echo "::error::Checksum of ${ASSET} does not match the upstream SHA256SUMS"; exit 1; }
+              echo "upstream checksum: OK"
+            else
+              echo "::warning::No entry for ${ASSET} in the upstream SHA256SUMS"
+            fi
+          else
+            echo "::warning::The upstream release has no SHA256SUMS"
+          fi
+          tar -tzf "up/${ASSET}" > up/list.txt
+          MEMBER=$(grep -E '(^|/)sing-box$' up/list.txt | head -1)
+          [ -n "$MEMBER" ] || { echo "::error::No sing-box member in ${ASSET}"; exit 1; }
+          tar -xzf "up/${ASSET}" -C up "$MEMBER"
+          mv "up/${MEMBER}" sing-box
+          chmod 755 sing-box
+          readelf -h sing-box | grep -q 'AArch64' || { echo "::error::The binary is not arm64"; exit 1; }
+          if readelf -l sing-box | grep -q 'INTERP'; then echo "::error::The binary is dynamically linked"; exit 1; fi
+          ./sing-box version | tee version.txt
+          [ "$(head -1 version.txt)" = "sing-box version ${VER}" ] \
+            || { echo "::error::The binary reports '$(head -1 version.txt)', singbox-core-update expects 'sing-box version ${VER}'"; exit 1; }
+          # the point of the full variant
+          grep -qw with_naive_outbound version.txt || { echo "::error::The binary has no NaiveProxy outbound (with_naive_outbound)"; exit 1; }
+          # a flat archive, the same layout as the lean release
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/${OUT}" sing-box
+          [ "$(tar -tzf "dist/${OUT}")" = "sing-box" ] || { echo "::error::Unexpected archive layout"; exit 1; }
+          [ "$(stat -c %s "dist/${OUT}")" -gt 1048576 ] || { echo "::error::Archive is smaller than 1 MiB"; exit 1; }
+          (cd dist && sha256sum "${OUT}" > SHA256SUMS)
+          echo "size_mb=$(awk -v s="$(stat -c %s sing-box)" 'BEGIN { printf "%.1f", s / 1048576 }')" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update release
+        if: steps.check.outputs.mirror == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ steps.upstream.outputs.btag }}"
+          name: "sing-box-lx ${{ steps.upstream.outputs.btag }}"
+          make_latest: false
+          overwrite_files: true
+          body: |
+            Full build of [Leadaxe/sing-box-lx ${{ steps.upstream.outputs.tag }}](https://github.com/Leadaxe/sing-box-lx/releases/tag/${{ steps.upstream.outputs.tag }}) for singA (linux-arm64, static musl), unchanged, with the NaiveProxy outbound.
+            Unpacked binary: ~${{ steps.fetch.outputs.size_mb }} MB: on devices with <=128 MB flash it may not fit. Not the "latest" release: install.sh and singbox-core-update take the lean build by default (`-singa-lean` release). The binary reports the version without "-full".
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      # The full release must never be what routers get as "latest" (that is the lean one), and it must carry
+      # the archive and SHA256SUMS. Runs BEFORE the prune.
+      - name: Verify the published release
+        if: steps.check.outputs.mirror == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.btag }}
+          ASSET: ${{ steps.upstream.outputs.basset }}
+        run: |
+          set -euo pipefail
+          curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > rel.json
+          jq -e --arg a "${ASSET}" '[.assets[] | select(.name == $a and .state == "uploaded" and .size > 1048576)] | length == 1' rel.json >/dev/null \
+            || { echo "::error::Asset ${ASSET} is missing in the release or too small"; exit 1; }
+          jq -e '[.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded")] | length == 1' rel.json >/dev/null \
+            || { echo "::error::SHA256SUMS is missing in the release"; exit 1; }
+          LATEST=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" | jq -r '.tag_name // empty')
+          [ "${LATEST}" != "${TAG}" ] || { echo "::error::The full release became 'latest': routers would get the full core by default"; exit 1; }
+          echo "verify release: OK (${TAG}, latest is '${LATEST}')"
+
+      - name: Prune older full releases
+        if: steps.check.outputs.mirror == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.upstream.outputs.btag }}
+        run: |
+          set -euo pipefail
+          [ -n "${KEEP}" ] || { echo "::error::KEEP is empty, refusing to prune"; exit 1; }
+          # everything that is not a lean build: older full mirrors and the bare-tag mirrors of the old workflow
+          gh release list --repo "${GITHUB_REPOSITORY}" --limit 200 --json tagName,name --jq \
+            '.[] | select(.name | startswith("sing-box-lx ")) | select(.tagName | endswith("-singa-lean") | not) | select(.tagName != "'"$KEEP"'") | .tagName' \
+          | while read -r OLD_TAG; do
+              [ -n "${OLD_TAG}" ] || continue
+              echo "Removing superseded mirror: ${OLD_TAG}"
+              gh release delete "${OLD_TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag \
+                || echo "::warning::Failed to delete release/tag ${OLD_TAG} (the tag may already be gone)"
+            done
+
+  build:
+    needs: mirror
+    # Native arm64 runner (free for public repositories only): the verify steps run the built binary directly,
+    # no qemu. On a private repo use a larger arm64 runner, or build on x86_64 and run the binary under qemu-user.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve upstream tag
+        id: upstream
+        env:
+          # the tag the full mirror job has just resolved (and published or found published): the pair is
+          # built from one upstream tag
+          TAG: ${{ needs.mirror.outputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::Unexpected upstream tag: '${TAG}'"; exit 1 ;;
+          esac
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*) echo "::error::Unsafe characters in tag '${TAG}'"; exit 1 ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
           # what is built and published: tag v1.14.4-lx.36-singa-lean, version 1.14.4-lx.36-singa-lean
           echo "btag=${TAG}${SUFFIX}" >> "$GITHUB_OUTPUT"
           echo "bver=${TAG#v}${SUFFIX}" >> "$GITHUB_OUTPUT"
 
-      # Skip when the lean release of this upstream tag is already published. The tag carries the suffix, so a
-      # release of the old mirror workflow (the full upstream archive, bare tag) never matches: the first run
-      # builds the lean one and the prune step removes the old one.
+      # Skip when the lean release of this upstream tag is already published (the tag carries the suffix, so
+      # the full mirror of the same upstream tag never matches).
       - name: Check if already built
         id: check
         env:
@@ -208,7 +372,8 @@ jobs:
           # The tag list only proves what was passed to `go build`: a tag the source does not know is ignored
           # silently. This is the real check: a config of the shape the singA compiler writes (wireguard
           # endpoint with the gVisor stack and AmneziaWG fields, hysteria2 salamander / gecko, VLESS Reality +
-          # xhttp / grpc, DNS group, urltest modes, reject rules, Clash API) must be accepted by `sing-box check`.
+          # xhttp / grpc, a MASQUE (WARP) outbound, DNS group, urltest modes, reject rules, Clash API) must be accepted by
+          # `sing-box check`. MASQUE needs no tag of its own: it sits behind with_quic + with_gvisor, both in BUILD_TAGS.
           # No ENABLE_DEPRECATED_* here on purpose: the config must be valid as the compiler writes it today.
           cat > check.json <<'JSON'
           {
@@ -253,11 +418,16 @@ jobs:
                 "uuid": "00000000-0000-4000-8000-000000000000",
                 "tls": { "enabled": true, "server_name": "example.com" },
                 "transport": { "type": "grpc", "service_name": "svc" } },
-              { "type": "urltest", "tag": "proxy-auto", "outbounds": [ "hy2", "hy2-gecko", "vl", "vl-grpc", "awg" ],
+              { "type": "masque", "tag": "warp-masque", "server": "162.159.198.2", "server_port": 443, "routing_mark": 255,
+                "profile": "cloudflare", "vhttp": "h2", "tls": { "server_name": "www.apple.com" },
+                "private_key": "MHcCAQEEIO8aB60eNLhrlbrK4FJalqV360EohNPCOkGRvJGGRw6foAoGCCqGSM49AwEHoUQDQgAEKQ9fFZgXzCJVZRGOnR0pU/mPf5DELNBff4XlEVfGOAvbgJs+4gpXeN1Ds/kFeR6SQQk7p1FFEvr6LDHRGhuv8A==",
+                "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcU3qD1Ffdqcmkk42EchfB5gFD488BL2LhFBv509Py4N9Geeztp/zyz32w9aGNycgNYW5Keqr/M4aq1eh3TldwQ==",
+                "ip": "172.16.0.2", "ipv6": "2606:4700:110:8a36:df92:102a:9602:fa18", "mtu": 1280 },
+              { "type": "urltest", "tag": "proxy-auto", "outbounds": [ "hy2", "hy2-gecko", "vl", "vl-grpc", "awg", "warp-masque" ],
                 "url": "https://cp.cloudflare.com/generate_204", "interval": "1m", "interrupt_exist_connections": false, "tolerance": 50 },
               { "type": "urltest", "tag": "dedicated", "outbounds": [ "hy2", "vl" ],
                 "url": "https://cp.cloudflare.com/generate_204", "interval": "1m", "interrupt_exist_connections": false, "mode": "failover" },
-              { "type": "selector", "tag": "proxy", "outbounds": [ "proxy-auto", "hy2", "hy2-gecko", "vl", "vl-grpc", "awg", "direct" ], "default": "proxy-auto" },
+              { "type": "selector", "tag": "proxy", "outbounds": [ "proxy-auto", "hy2", "hy2-gecko", "vl", "vl-grpc", "awg", "warp-masque", "direct" ], "default": "proxy-auto" },
               { "type": "selector", "tag": "probe", "outbounds": [ "hy2", "vl", "awg" ], "default": "hy2" }
             ],
             "route": {
@@ -416,7 +586,12 @@ jobs:
             || { echo "::error::Asset ${ASSET} is missing in the release or too small"; exit 1; }
           jq -e '[.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded")] | length == 1' latest.json >/dev/null \
             || { echo "::error::SHA256SUMS is missing in the release"; exit 1; }
-          echo "verify release: OK (${LATEST}, ${ASSET})"
+          # the pair: the full mirror of the same upstream tag is published (the mirror job runs first)
+          FULL_TAG="${TAG%-singa-lean}-full"
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${FULL_TAG}")" = "200" ] \
+            || { echo "::error::The full release ${FULL_TAG} is missing: routers derive it from the lean one"; exit 1; }
+          echo "verify release: OK (${LATEST}, ${ASSET}, pair ${FULL_TAG})"
 
       - name: Prune older releases
         if: steps.check.outputs.build == 'true'
@@ -427,7 +602,7 @@ jobs:
           set -euo pipefail
           [ -n "${KEEP}" ] || { echo "::error::KEEP is empty, refusing to prune"; exit 1; }
           gh release list --repo "${GITHUB_REPOSITORY}" --limit 200 --json tagName,name --jq \
-            '.[] | select(.name | startswith("sing-box-lx ")) | select(.tagName != "'"$KEEP"'") | .tagName' \
+            '.[] | select(.name | startswith("sing-box-lx ")) | select(.tagName | endswith("-singa-lean")) | select(.tagName != "'"$KEEP"'") | .tagName' \
           | while read -r OLD_TAG; do
               [ -n "${OLD_TAG}" ] || continue
               echo "Removing superseded build: ${OLD_TAG}"

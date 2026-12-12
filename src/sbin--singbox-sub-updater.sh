@@ -1,5 +1,5 @@
 #!/bin/sh
-# singbox-sub-updater v7.2 — vless (xhttp/ws/grpc/reality, encryption), hysteria2/hy2 & amneziawg/wireguard support
+# singbox-sub-updater v7.3 — vless (xhttp/ws/grpc/reality, encryption), hysteria2/hy2, naive+https/naive+quic & amneziawg/wireguard support
 
 LOCKFILE="/var/run/singbox-sub.lock"
 RESULT_FILE="/var/run/singbox-sub.result"
@@ -40,6 +40,18 @@ function hex2dec(h,   i, l, d, n) {
     }
     return n;
 }
+# percent-decoding only ("+" stays a plus): userinfo and header values of a naive link, base64 keys of a masque:// link
+function pct_decode(str,    res, i, c) {
+    res = ""
+    for (i = 1; i <= length(str); i++) {
+        c = substr(str, i, 1)
+        if (c == "%" && substr(str, i + 1, 2) ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) {
+            res = res sprintf("%c", hex2dec(substr(str, i + 1, 2)))
+            i += 2
+        } else { res = res c }
+    }
+    return res
+}
 function url_decode(str,    res, i, c, hex) {
     res = ""
     for (i = 1; i <= length(str); i++) {
@@ -65,14 +77,19 @@ BEGIN {
 }
 {
     sub(/\r$/, "", $0)
-    if (!match($0, /^(vless|amneziawg|wireguard|hysteria2|hy2):\/\//)) next
+    if (!match($0, /^(vless|amneziawg|wireguard|hysteria2|hy2|masque|naive\+https|naive\+quic):\/\//)) next
 
     type = "vless"
     if (match($0, /^amneziawg:\/\//)) type = "amneziawg"
     if (match($0, /^wireguard:\/\//)) type = "wireguard"
     if (match($0, /^(hysteria2|hy2):\/\//)) type = "hysteria2"
+    if (match($0, /^masque:\/\//)) type = "masque"
+    # naive (DuckSoft share link): naive+https://[user:pass@]host[:port][?extra-headers=..&padding=..]#name;
+    # naive+quic:// is the same over QUIC (HTTP/3)
+    nv_quic = ""
+    if (match($0, /^naive\+(https|quic):\/\//)) { type = "naive"; if (match($0, /^naive\+quic:/)) nv_quic = "1" }
 
-    sub(/^(vless|amneziawg|wireguard|hysteria2|hy2):\/\//, "", $0)
+    sub(/^(vless|amneziawg|wireguard|hysteria2|hy2|masque|naive\+https|naive\+quic):\/\//, "", $0)
     line = $0
     tag = ""; query = ""; uuid = ""; host = ""; port = "443"
 
@@ -103,7 +120,7 @@ BEGIN {
     hy_ports = ""
     if (type == "hysteria2" && port_raw ~ /^[0-9]+([,-][0-9]+)+$/) hy_ports = port_raw
 
-    if (tag == "") tag = "Node_" host "_" port
+    if (tag == "") tag = (type == "masque" ? "masque-" : "Node_") host (type == "masque" ? "-" : "_") port
 
     security = "none"; sni = ""; pbk = ""; sid = ""
     transport = "none"; path = ""; thost = ""; mode = ""; flow = ""; service_name = ""
@@ -113,6 +130,8 @@ BEGIN {
     awg_s1 = "0"; awg_s2 = "0"
     awg_h1 = "0"; awg_h2 = "0"; awg_h3 = "0"; awg_h4 = "0"
     awg_extra = ""
+    mq_priv = ""; mq_qpriv = ""; mq_vhttp = ""; mq_mtu = ""; mq_bad = 0
+    nv_user = ""; nv_hdrs = ""
     enc = ""; hy_pw = ""; hy_obfs = ""; hy_obfs_pw = ""; hy_insecure = ""; hy_mport = ""; hy_omin = ""; hy_omax = ""
 
     if (query != "") {
@@ -141,6 +160,7 @@ BEGIN {
                 if (kv[1] == "obfs-max-packet-size" && kv[2] ~ /^[0-9]+$/) hy_omax = kv[2]
                 if ((kv[1] == "insecure" || kv[1] == "allowInsecure") && (kv[2] == "1" || kv[2] == "true")) hy_insecure = "1"
             }
+            if (type == "naive" && kv[1] == "extra-headers") nv_hdrs = kv[2]
             if (kv[1] == "serviceName") service_name = url_decode(kv[2])
 
             if (kv[1] == "publickey") awg_pubkey = kv[2]
@@ -159,7 +179,29 @@ BEGIN {
                 gsub(/["\\]/, "\\\\&", xv)
                 awg_extra = awg_extra ",\"" AWG_X[kv[1]] "\":\"" xv "\""
             }
+            # masque:// (after the generic lines above, so the percent-decoded values win): publickey and
+            # address share their names with amneziawg://, the rest is MASQUE only
+            if (type == "masque") {
+                if (kv[1] == "publickey" || kv[1] == "public_key")      awg_pubkey = pct_decode(kv[2])
+                if (kv[1] == "private_key" || kv[1] == "privatekey")    mq_qpriv = pct_decode(kv[2])
+                if (kv[1] == "vhttp")                                    mq_vhttp = tolower(kv[2])
+                if (kv[1] == "mtu" && kv[2] ~ /^[0-9]+$/)                mq_mtu = kv[2]
+                # only the Cloudflare profile is supported: any other one is skipped, not misread
+                if (kv[1] == "profile" && kv[2] != "" && tolower(kv[2]) != "cloudflare") mq_bad = 1
+            }
         }
+    }
+
+    # masque://<private key>@host:port?publickey=&address=... : the userinfo is the client key. A link
+    # without vhttp means h3 (the convention of the apps that write these links, not the core default).
+    if (type == "masque") {
+        mq_priv = pct_decode(uuid); uuid = ""
+        if (mq_priv == "") mq_priv = mq_qpriv
+        gsub(/[[:cntrl:]]/, "", mq_priv)
+        if (mq_bad || mq_priv == "" || awg_pubkey == "" || awg_addr == "") next
+        if (mq_vhttp != "h2" && mq_vhttp != "auto") mq_vhttp = "h3"
+        awg_extra = awg_extra ",\"vhttp\":\"" mq_vhttp "\""
+        if (mq_mtu != "") awg_extra = awg_extra ",\"mtu\":\"" mq_mtu "\""
     }
 
     # hysteria2: the userinfo is the auth string (password), not a UUID. Everything optional goes
@@ -177,6 +219,22 @@ BEGIN {
             awg_extra = awg_extra ",\"obfs\":\"" hy_obfs "\",\"obfs_password\":\"" xv "\""
             if (hy_omin != "") awg_extra = awg_extra ",\"obfs_min_packet_size\":\"" hy_omin "\""
             if (hy_omax != "") awg_extra = awg_extra ",\"obfs_max_packet_size\":\"" hy_omax "\""
+        }
+    }
+    # naive: userinfo is "user:pass" (a lone value is the password, as NekoBox / NaiveGUI read it). The padding
+    # parameter has no sing-box counterpart and is ignored; extra-headers stay percent-encoded (the compiler
+    # decodes and checks them), the optional "sni" parameter is the TLS server name.
+    if (type == "naive") {
+        ui = index(uuid, ":")
+        if (ui > 0) { nv_user = pct_decode(substr(uuid, 1, ui - 1)); hy_pw = pct_decode(substr(uuid, ui + 1)) }
+        else        { nv_user = ""; hy_pw = pct_decode(uuid) }
+        uuid = ""
+        gsub(/[[:cntrl:]]/, "", nv_user); gsub(/[[:cntrl:]]/, "", hy_pw); gsub(/[[:cntrl:]]/, "", nv_hdrs)
+        if (nv_user != "") { xv = nv_user; gsub(/["\\]/, "\\\\&", xv); awg_extra = awg_extra ",\"username\":\"" xv "\"" }
+        if (nv_quic == "1") awg_extra = awg_extra ",\"quic\":\"1\""
+        if (nv_hdrs != "" && length(nv_hdrs) <= 2048) {
+            xv = nv_hdrs; gsub(/["\\]/, "\\\\&", xv)
+            awg_extra = awg_extra ",\"extra_headers\":\"" xv "\""
         }
     }
     gsub(/[[:cntrl:]]/, "", enc)
@@ -199,6 +257,7 @@ BEGIN {
     gsub(/["\\]/, "\\\\&", flow)
     gsub(/["\\]/, "\\\\&", enc)
     gsub(/["\\]/, "\\\\&", hy_pw)
+    gsub(/["\\]/, "\\\\&", mq_priv)
     gsub(/["\\]/, "\\\\&", awg_pubkey)
     gsub(/["\\]/, "\\\\&", awg_addr)
     gsub(/["\\]/, "\\\\&", awg_jc)
@@ -228,6 +287,7 @@ BEGIN {
     print "flow=" flow
     print "encryption=" enc
     print "password=" hy_pw
+    print "private_key=" mq_priv
     print "peer_public_key=" awg_pubkey
     print "local_address="   awg_addr
     print "jc=" awg_jc
@@ -250,7 +310,7 @@ fetch_and_decode() {
     curl -sL --max-filesize 2097152 --connect-timeout 10 --max-time 30 "$url" > "$raw"
     [ $? -eq 0 ] && [ -s "$raw" ] || { rm -f "$raw"; return 1; }
 
-    if ! grep -qE "(vless|amneziawg|wireguard|hysteria2|hy2)://" "$raw"; then
+    if ! grep -qE '(vless|amneziawg|wireguard|hysteria2|hy2|masque|naive\+https|naive\+quic)://' "$raw"; then
         if command -v base64 >/dev/null 2>&1; then
             base64 -d "$raw" > "${raw}.dec" 2>/dev/null
         else
@@ -274,7 +334,7 @@ build_nodes_json() {
                 n_trn="none"; n_path=""; n_thost=""; n_mode=""; n_flow=""
                 n_pub=""; n_addr=""; n_jm="0"; n_jx="0"
                 n_jc="0"; n_s1="0"; n_s2="0"; n_h1="0"; n_h2="0"; n_h3="0"; n_h4="0"
-                n_ex=""; n_enc=""; n_pw=""
+                n_ex=""; n_enc=""; n_pw=""; n_priv=""
                 ;;
             type=*)            n_t="${line#*=}"    ;;
             tag=*)             n_tag="${line#*=}"  ;;
@@ -292,6 +352,7 @@ build_nodes_json() {
             flow=*)            n_flow="${line#*=}" ;;
             encryption=*)      n_enc="${line#*=}"  ;;
             password=*)        n_pw="${line#*=}"   ;;
+            private_key=*)     n_priv="${line#*=}" ;;
             peer_public_key=*) n_pub="${line#*=}"  ;;
             local_address=*)   n_addr="${line#*=}" ;;
             jc=*)              n_jc="${line#*=}"   ;;
@@ -309,6 +370,11 @@ build_nodes_json() {
                     [ "$first" -eq 0 ] && json_out="${json_out},"
                     if [ "$n_t" = "amneziawg" ]; then
                         json_out="${json_out}{\"type\":\"${n_t}\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"uuid\":\"${n_id}\",\"security\":\"${n_sec}\",\"sni\":\"${n_sni}\",\"pbk\":\"${n_pbk}\",\"sid\":\"${n_sid}\",\"transport\":\"${n_trn}\",\"path\":\"${n_path}\",\"thost\":\"${n_thost}\",\"mode\":\"${n_mode}\",\"peer_public_key\":\"${n_pub}\",\"local_address\":\"${n_addr}\",\"jc\":\"${n_jc}\",\"jmin\":\"${n_jm}\",\"jmax\":\"${n_jx}\",\"s1\":\"${n_s1}\",\"s2\":\"${n_s2}\",\"h1\":\"${n_h1}\",\"h2\":\"${n_h2}\",\"h3\":\"${n_h3}\",\"h4\":\"${n_h4}\"${n_ex}}"
+                    elif [ "$n_t" = "masque" ]; then
+                        # vhttp / mtu come in n_ex, the same verbatim slot as the other types' extras
+                        json_out="${json_out}{\"type\":\"masque\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"private_key\":\"${n_priv}\",\"peer_public_key\":\"${n_pub}\",\"local_address\":\"${n_addr}\",\"sni\":\"${n_sni}\"${n_ex}}"
+                    elif [ "$n_t" = "naive" ]; then
+                        json_out="${json_out}{\"type\":\"naive\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"password\":\"${n_pw}\",\"sni\":\"${n_sni}\"${n_ex}}"
                     elif [ "$n_t" = "hysteria2" ]; then
                         json_out="${json_out}{\"type\":\"hysteria2\",\"tag\":\"${n_tag}\",\"server\":\"${n_srv}\",\"server_port\":\"${n_port}\",\"password\":\"${n_pw}\",\"sni\":\"${n_sni}\"${n_ex}}"
                     else

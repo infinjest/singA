@@ -1,6 +1,6 @@
 # singA
 
-TProxy клиент для arm64 роутеров на OpenWrt. На лёгкой сборке из форка sing-box с поддержкой xhttp, aWG2/aWG3.x, hy2. С раздельным туннелированием и гигиеной DNS, c GUI на порту `1104`.
+TProxy клиент для arm64 роутеров на OpenWrt. Ядро - sing-box-lx с поддержкой xhttp, aWG2/aWG3.x, masque. С раздельным туннелированием и гигиеной DNS, c GUI на порту `1104`.
 
 ```sh
 sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install.sh)"
@@ -12,8 +12,10 @@ sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install
 
 **Протоколы и импорт**
 - amneziaWG 2.0 и 3.x: импорт `amnezia_config.vpn` из AmneziaVPN или конфига WARP `.conf` (см. [warpscout](https://github.com/vernette/warpscout))
+- WARP через masque-h2: импорт конфига WARP `.conf`, генерированного warpscout. SNI в добавленном узле можно отредактировать из панели
 - vless + xhttp/tcp + reality: импорт по ссылке `vless://`
 - hysteria2: ссылки `hysteria2://` и `hy2://`, обфускация salamander и gecko, port hopping
+- NaiveProxy: ссылка `naive+https://` (HTTP/2, TCP) в стандарте DuckSoft; нужно полное ядро (см. «Остальное/Ядро»)
 
 **Маршрутизация - режимы, исключения**
 - 3 режима: 1) всё в прокси; 2) всё в прокси, кроме РУ (рекомендуется, по умолчанию); 3) обход РКН: в прокси только заблокированное и замедленное в РФ
@@ -39,15 +41,18 @@ sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install
 
 **Узлы, надёжность, обслуживание**
 - При двух и более узлах автовыбор: самый быстрый (по умолчанию), `failover` или `round_robin`
-- Watchdog (по умолчанию): раз в ~3 минуты качает ≥ 20 КБ по HTTPS через активный узел; при двух неудачах подряд закрепляет лучший рабочий узел. ~15 МБ трафика в сутки
+- Если все узлы выключены, ядро останавливается; при включении узла запускается снова
+- Watchdog (по умолчанию): раз в минуту качает ≥ 20 КБ по HTTPS через активный узел; при двух неудачах подряд закрепляет лучший рабочий узел. ~45 МБ трафика в сутки
 - «Seen as» (кнопка «Обновить локацию»): страна выхода каждого узла так, как её увидит клиент за роутером
 - GOMEMLIMIT (по умолчанию 75 МиБ) защищает роутеры с 256 МБ RAM от OOM-kill; в шапке показан RSS sing-box
-- Обновление ядра из панели: проверка SHA256SUMS, проверка нового бинарника и конфигурации до замены, откат, если новое ядро не запустилось
+- Обновление ядра из панели: проверка SHA256SUMS и места на flash, проверка нового бинарника и конфигурации до замены, откат, если новое ядро не запустилось
 - Автообновление подписок и баз правил по расписанию, кнопка у даты баз обновляет их сразу
 - Просмотр лога sing-box в панели; уровень логирования выбирается там же и применяется сразу
 
 **Ядро**
-- Ядро ставится и обновляется из релизов репозитория, в облегчённой сборке на основе sing-box-lx только нужные singA теги, их полный список в комментариях .github/workflows/mirror-singbox.yml.
+- Ядро ставится и обновляется из релизов этого репозитория (`.github/workflows/mirror-singbox.yml`). Вариант выбирается при установке (опция UCI `core_variant`, `lean` по умолчанию):
+  - `lean` - облегчённая сборка на основе sing-box-lx, только нужные singA теги (список в комментариях workflow и в описании релиза), около 43 МБ; без NaiveProxy. Релиз `<тег>-singa-lean`, он же latest
+  - `full` - полное ядро апстрима для роутеров (статический musl), зеркало без изменений, релиз `<тег>-full`; с NaiveProxy, около 75 МБ. На устройствах с flash ≤128 МБ места может не хватить
 
 </details>
 
@@ -65,7 +70,7 @@ sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install
 sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install.sh)"
 ```
 
-Установщик разворачивает все компоненты, создаёт UCI-конфиг с дефолтами и регистрирует сервис в procd. Существующая конфигурация не перезаписывается.
+Установщик спрашивает вариант ядра, разворачивает все компоненты, создаёт UCI-конфиг с дефолтами и регистрирует сервис в procd. Существующая конфигурация не перезаписывается.
 
 После установки:
 
@@ -73,7 +78,7 @@ sh -c "$(curl -sL https://raw.githubusercontent.com/infinjest/singA/main/install
 sh /usr/sbin/singbox-integrity-test   # интеграционные тесты (после чистой установки)
 sh /usr/sbin/singbox-compiler-test    # проверка JSON для всех режимов
 sh /etc/sing-box/update-rules.sh      # обновление баз вручную, перезапуск ядра
-sh /usr/sbin/singbox-uninstall        # удаление; --purge также удаляет UCI-конфиг и пакеты, добавленные установщиком
+sh /usr/sbin/singbox-uninstall        # удаление; --purge удаляет UCI-конфиг и добавленные пакеты
 ```
 
 ---
@@ -84,7 +89,7 @@ sh /usr/sbin/singbox-uninstall        # удаление; --purge также у�
 
 | Компонент | Роль |
 |---|---|
-| [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) | ядро (форк sing-box от Leadaxe с поддержкой xhttp, aWG2/aWG3.x). Latest release - источник для облегчённой сборки |
+| [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) | ядро (форк sing-box от Leadaxe с поддержкой xhttp, aWG2/aWG3.x). Latest release - источник для обеих сборок (lean собирается, full зеркалируется) |
 | nftables TProxy | перехват трафика |
 | RPCD + UCI | API и хранение конфигурации |
 | Vanilla JS SPA | веб-интерфейс |
@@ -103,10 +108,10 @@ sh /usr/sbin/singbox-uninstall        # удаление; --purge также у�
 | `rpcd--singbox.lua` | `/usr/libexec/rpcd/singbox` | RPCD-плагин, API веб-интерфейса через ubus |
 | `lib--singbox-validate.lua` | `/usr/lib/singbox/validate.lua` | валидация полей: используется `rpcd` (до записи) и `compiler` (повторно) |
 | `lib--singbox-common.lua` | `/usr/lib/singbox/common.lua` | общие функции: shell, Clash API, pid-файлы, очистка ANSI - используется `rpcd`, `compiler`, watchdog, probe, logtail |
-| `sbin--singbox-sub-updater.sh` | `/usr/sbin/singbox-sub-updater` | загрузчик подписок: скачивает vless/aWG по URL из UCI, парсит в узлы, кэширует JSON в tmpfs |
+| `sbin--singbox-sub-updater.sh` | `/usr/sbin/singbox-sub-updater` | загрузчик подписок: скачивает vless/hysteria2/naive/aWG по URL из UCI, парсит в узлы, кэширует JSON в tmpfs |
 | `sbin--singbox-watchdog.lua` | `/usr/sbin/singbox-watchdog` | watchdog: глубокая проверка активного узла и автопереключение (procd-инстанс, при `watchdog=1`, по умолчанию включён) |
 | `sbin--singbox-core-update.sh` | `/usr/sbin/singbox-core-update` | обновление ядра из релизов репозитория с проверками и откатом (запускается из панели) |
-| `sbin--singbox-node-probe.lua` | `/usr/sbin/singbox-node-probe` | проверка узлов по очереди: страна выхода (колонка «Seen as», запускается из панели) |
+| `sbin--singbox-node-probe.lua` | `/usr/sbin/singbox-node-probe` | проверка узлов по очереди на предмет страны выхода (колонка «Seen as», запускается из панели) |
 | `etc-singbox--update-rules.sh` | `/etc/sing-box/update-rules.sh` | обновление баз: скачивает .srs, перезапускает sing-box; расписание задаётся через cron_schedule |
 | `www--singbox.html` | `/www/singbox/singbox.html` | одностраничный UI (порт 1104): авторизация через ubus session.login, управление параметрами/узлами/подписками |
 | `www--singbox-logo.gif` | `/www/singbox/logo.gif` | анимированный логотип справа от «singA x.y.z» в шапке |

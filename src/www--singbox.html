@@ -115,6 +115,7 @@
            Fixed width: the column keeps its size when the URL is revealed. The mask is a long run of "*" clipped to that width (fills the column, no "…") */
         .sub-url { color:#64748b; width:360px; max-width:100%; overflow:hidden; text-overflow:clip; white-space:nowrap; cursor:pointer; font-family:monospace; }
         .sub-url[data-shown="1"] { white-space:normal; word-break:break-all; }
+        .srv-host { cursor:pointer; font-family:monospace; word-break:break-all; }
         /* the revealed URL wraps and makes the row taller: top alignment keeps the other cells of the row in place */
         #sub-table td { vertical-align:top; }
         .row-actions { display:inline-flex; gap:4px; justify-content:flex-end; }
@@ -298,9 +299,9 @@
                     <button class="btn btn-sm btn-muted" onclick="toggleAllNodes()">Включить/выключить все узлы</button>
                 </div>
             </h3>
-            <table id="nodes-table"><thead><tr><th>Тег</th><th>Протокол</th><th>Сервер</th><th>Порт</th><th title="Последний успешный тест urltest">Пинг</th><th title="Страна выхода (ISO-код) так, как её увидит клиент за роутером на 2ip.io при этом узле (с учётом режима маршрутизации). RU - красным, остальные страны - зелёным. Цвет блёкнет до серого по мере устаревания результата. Если узлы нельзя выбирать по одному (один узел или выключен Watchdog), клиентский результат есть только у активного узла, у остальных - выход через сам узел">Seen as</th><th></th></tr></thead><tbody></tbody></table>
+            <table id="nodes-table"><thead><tr><th>Тег</th><th title="Протокол узла и транспорт на проводе (TCP или UDP)">Протокол, TCP/UDP</th><th>Сервер</th><th>Порт</th><th title="Последний успешный тест urltest">Пинг</th><th title="Страна выхода (ISO-код) так, как её увидит клиент за роутером на 2ip.io при этом узле (с учётом режима маршрутизации). RU - красным, остальные страны - зелёным. Цвет блёкнет до серого по мере устаревания результата. Если узлы нельзя выбирать по одному (один узел или выключен Watchdog), клиентский результат есть только у активного узла, у остальных - выход через сам узел">Seen as</th><th></th></tr></thead><tbody></tbody></table>
             <div class="actions">
-                <button class="btn btn-success" onclick="openImportModal()" title="Ссылки vless:// и hy2:// (hysteria2://), vpn:// из Amnezia, конфиги AmneziaWG / WireGuard / WARP (текст [Interface]/[Peer] из буфера или файлы .vpn/.conf). Можно сразу несколько">Импорт ссылки vless/hy2 или конфига Amnezia/WARP</button>
+                <button class="btn btn-success" onclick="openImportModal()" title="Ссылки vless://, hy2:// (hysteria2://), naive+https:// и naive+quic://, masque://, vpn:// из Amnezia, конфиги AmneziaWG / WireGuard / WARP (текст [Interface]/[Peer] из буфера или файлы .vpn/.conf), WARP MASQUE (ссылки masque://, usque config.json, например из warpscout). Можно сразу несколько">Импорт ссылки vless/hy2/naive или конфига Amnezia/WARP</button>
                 <div class="inline-ctl push-right">
                     <label for="cfg-node-mode">Выбор узла</label>
                     <select id="cfg-node-mode" onchange="onNodeModeChange()">
@@ -308,7 +309,7 @@
                         <option value="failover">Держаться за рабочий (failover)</option>
                         <option value="round_robin">Балансировка по пулу узлов</option>
                     </select>
-                    <label title="Раз в ~3 минуты: HTTPS ≥ 20 КБ через активный узел, при двух неудачах подряд автопереключение (~15–20 МБ/сутки)"><input type="checkbox" id="cfg-watchdog" onchange="onWatchdogChange()"> Watchdog: проверка активного узла</label>
+                    <label title="Раз в минуту: HTTPS ≥ 20 КБ через активный узел, при двух неудачах подряд автопереключение (~45 МБ/сутки)"><input type="checkbox" id="cfg-watchdog" onchange="onWatchdogChange()"> Watchdog: проверка активного узла</label>
                 </div>
             </div>
             <div id="wd-status" class="hint" style="text-align:right"></div>
@@ -349,13 +350,15 @@ async function toggleNode(sec, newVal) {
 async function toggleAllNodes() {
     const cfg = await ubusCall("singbox", "get_config");
     const entries = Object.entries(cfg.nodes || {});
-    if (entries.length === 0) return;
-    const anyEnabled = entries.some(([, n]) => n.enabled !== "0");
+    const subNodes = cfg.sub_nodes || [];
+    if (entries.length === 0 && subNodes.length === 0) return;
+    const anyEnabled = entries.some(([, n]) => n.enabled !== "0") || subNodes.some(n => n._sub_off !== "1");
     const newVal = anyEnabled ? "0" : "1";
     if (!confirm(anyEnabled ? 'Выключить все узлы?' : 'Включить все узлы?')) return;
     for (const [sec] of entries) {
         await ubusCall("singbox", "edit_node", { section: sec, node: { enabled: newVal } });
     }
+    if (subNodes.length) await ubusCall("singbox", "toggle_all_sub_nodes", { enabled: newVal });
     await applyAndReload();
     showToast(anyEnabled ? 'Все узлы выключены' : 'Все узлы включены');
 }
@@ -473,6 +476,28 @@ function exportNode(n) {
         }
         if (n.server_ports)                params.set('mport', n.server_ports);
         uri = `hysteria2://${encodeURIComponent(n.password || '')}@${n.server}:${n.server_port}/?${params.toString()}#${encodeURIComponent(n.tag || '')}`;
+    } else if (n.type === 'masque') {
+        // masque:// as LxBox / singbox-launcher write it; vhttp is always emitted: a link without it means h3
+        const q = new URLSearchParams();
+        q.set('publickey', n.peer_public_key || '');
+        q.set('address', String(n.local_address || '').split(/[,\s]+/).filter(Boolean).join(','));
+        q.set('profile', 'cloudflare');
+        q.set('vhttp', n.vhttp === 'h3' || n.vhttp === 'h2' ? n.vhttp : 'auto');
+        if (n.sni) q.set('sni', n.sni);
+        if (n.mtu) q.set('mtu', n.mtu);
+        const host = String(n.server).includes(':') ? '[' + n.server + ']' : n.server;
+        const port = n.server_port && String(n.server_port) !== '443' ? ':' + n.server_port : '';
+        uri = 'masque://' + (n.private_key || '') + '@' + host + port + '?' + q.toString() + '#' + encodeURIComponent(n.tag || '');
+    } else if (n.type === 'naive') {
+        // DuckSoft link: naive+https|quic://[user:pass@]host:port?extra-headers=..&sni=..#name
+        const params = [];
+        if (n.extra_headers) params.push('extra-headers=' + n.extra_headers);   // already percent-encoded
+        if (n.sni)           params.push('sni=' + encodeURIComponent(n.sni));
+        const cred = (n.username || n.password)
+            ? (n.username ? encodeURIComponent(n.username) + ':' : '') + encodeURIComponent(n.password || '') + '@' : '';
+        const host = n.server.includes(':') ? '[' + n.server + ']' : n.server;
+        uri = `naive+${n.quic === '1' ? 'quic' : 'https'}://${cred}${host}:${n.server_port || '443'}` +
+              `${params.length ? '?' + params.join('&') : '?'}#${encodeURIComponent(n.tag || '')}`;
     } else {
         alert('Экспорт для этого типа узла не поддерживается');
         return;
@@ -480,7 +505,7 @@ function exportNode(n) {
     const blob = new Blob([uri], { type: 'text/plain' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = (n.tag || 'node') + (n.type === 'vless' || n.type === 'hysteria2' ? '.txt' : '.conf');
+    a.download = (n.tag || 'node') + (n.type === 'vless' || n.type === 'hysteria2' || n.type === 'masque' || n.type === 'naive' ? '.txt' : '.conf');
     a.click();
 }
 
@@ -495,11 +520,28 @@ function openEditModal(btnEl) {
 
     const isAwg = n.type === 'amneziawg' || n.type === 'wireguard';
     const isHy2 = n.type === 'hysteria2';
-    document.getElementById('edit-vless-fields').style.display = (isAwg || isHy2) ? 'none' : '';
+    const isMasque = n.type === 'masque';
+    const isNaive = n.type === 'naive';
+    document.getElementById('edit-vless-fields').style.display = (isAwg || isHy2 || isMasque || isNaive) ? 'none' : '';
     document.getElementById('edit-awg-fields').style.display   = isAwg ? '' : 'none';
     document.getElementById('edit-hy2-fields').style.display   = isHy2 ? '' : 'none';
+    document.getElementById('edit-masque-fields').style.display = isMasque ? '' : 'none';
+    document.getElementById('edit-naive-fields').style.display = isNaive ? '' : 'none';
 
-    if (isHy2) {
+    if (isMasque) {
+        document.getElementById('edit-masque-privkey').value   = n.private_key     || '';
+        document.getElementById('edit-masque-pubkey').value    = n.peer_public_key || '';
+        document.getElementById('edit-masque-localaddr').value = n.local_address   || '';
+        document.getElementById('edit-masque-vhttp').value     = n.vhttp           || 'auto';
+        document.getElementById('edit-masque-sni').value       = n.sni             || '';
+        document.getElementById('edit-masque-mtu').value       = n.mtu             || '';
+    } else if (isNaive) {
+        document.getElementById('edit-naive-username').value = n.username || '';
+        document.getElementById('edit-naive-password').value = n.password || '';
+        document.getElementById('edit-naive-sni').value      = n.sni      || '';
+        document.getElementById('edit-naive-quic').checked   = n.quic === '1';
+        document.getElementById('edit-naive-headers').value  = decodeNaiveHeaders(n.extra_headers);
+    } else if (isHy2) {
         document.getElementById('edit-hy2-password').value = n.password      || '';
         document.getElementById('edit-hy2-sni').value      = n.sni           || '';
         document.getElementById('edit-hy2-obfs').value     = n.obfs          || '';
@@ -554,6 +596,8 @@ async function saveEditNode() {
     const type = document.getElementById('edit-type').value;
     const isAwg = type === 'amneziawg' || type === 'wireguard';
     const isHy2 = type === 'hysteria2';
+    const isMasque = type === 'masque';
+    const isNaive = type === 'naive';
 
     const node = {
         tag: document.getElementById('edit-tag').value,
@@ -561,7 +605,20 @@ async function saveEditNode() {
         server_port: document.getElementById('edit-port').value,
     };
 
-    if (isHy2) {
+    if (isMasque) {
+        node.private_key     = document.getElementById('edit-masque-privkey').value.trim();
+        node.peer_public_key = document.getElementById('edit-masque-pubkey').value.trim();
+        node.local_address   = document.getElementById('edit-masque-localaddr').value.trim();
+        node.vhttp           = document.getElementById('edit-masque-vhttp').value;
+        node.sni             = document.getElementById('edit-masque-sni').value.trim();     // empty = core default
+        node.mtu             = document.getElementById('edit-masque-mtu').value.trim();     // empty = core default (1280)
+    } else if (isNaive) {
+        node.username      = document.getElementById('edit-naive-username').value;
+        node.password      = document.getElementById('edit-naive-password').value;
+        node.sni           = document.getElementById('edit-naive-sni').value.trim();
+        node.quic          = document.getElementById('edit-naive-quic').checked ? '1' : '';
+        node.extra_headers = encodeNaiveHeaders(document.getElementById('edit-naive-headers').value);
+    } else if (isHy2) {
         node.password      = document.getElementById('edit-hy2-password').value;
         node.sni           = document.getElementById('edit-hy2-sni').value;
         node.obfs          = document.getElementById('edit-hy2-obfs').value;
@@ -671,6 +728,7 @@ async function updateStatus() {
     if (!s || s.error || typeof s.running !== 'boolean') return;
     coreState.running = s.running;
     if (s.sb_version) coreState.ver = s.sb_version;
+    if (s.core_variant) coreState.variant = s.core_variant;
     renderCorePill();
     renderDbPill(s);
 
@@ -858,7 +916,9 @@ function nodePortLabel(n) {
 }
 
 function protoLabel(n) {
+    if (n.type === 'naive') return n.quic === '1' ? 'naive-quic' : 'naive-https';
     if (n.type === 'amneziawg') return isAwg3(n) ? 'amneziaWG3' : 'amneziaWG2';
+    if (n.type === 'masque') return n.vhttp === 'h3' || n.vhttp === 'h2' ? 'masque-' + n.vhttp : 'masque';
     if (n.type === 'hysteria2') return (n.obfs === 'salamander' || n.obfs === 'gecko') ? 'hysteria2-' + n.obfs : 'hysteria2';
     if (n.type === 'vless') {
         const parts = ['vless'];
@@ -869,6 +929,15 @@ function protoLabel(n) {
     return n.type;
 }
 
+// Transport on the wire (what the provider sees): hysteria2, WireGuard / AmneziaWG, naive over QUIC and MASQUE over
+// HTTP/3 (auto too) are UDP; VLESS (every transport), naive over HTTP/2 and MASQUE over HTTP/2 are TCP
+function nodeTransport(n) {
+    if (n.type === 'hysteria2' || n.type === 'amneziawg' || n.type === 'wireguard') return 'UDP';
+    if (n.type === 'naive') return n.quic === '1' ? 'UDP' : 'TCP';
+    if (n.type === 'masque') return n.vhttp === 'h2' ? 'TCP' : 'UDP';     // auto = HTTP/3 first
+    return 'TCP';
+}
+
 // A subscription link usually contains a token, so the table shows it masked (a fixed run of "*")
 // and reveals it on click (see toggleSubUrl)
 function maskSubUrl(url) {
@@ -876,10 +945,24 @@ function maskSubUrl(url) {
     return String(url || '') ? '*'.repeat(64) : '';
 }
 
-function maskServer(s) {
-    const p = String(s || '').split('.');
-    if (p.length === 4 && p.every(x => /^\d{1,3}$/.test(x))) return `${p[0]}.*.*.${p[3]}`;
-    return s;
+// The "Server" cell: an IPv4 is shown as 1.*.*.4, a domain as a run of "*" revealed on click (the name reaches
+// the DOM only then, like a subscription URL); anything else (IPv6) as is
+let serverHosts = {}, serverSeq = 0;
+function serverCell(s) {
+    s = String(s || '');
+    const p = s.split('.');
+    if (p.length === 4 && p.every(x => /^\d{1,3}$/.test(x))) return esc(`${p[0]}.*.*.${p[3]}`);
+    if (!s || s.includes(':')) return esc(s);
+    const k = 'h' + (++serverSeq);
+    serverHosts[k] = s;
+    return `<span class="srv-host" data-k="${k}" data-shown="0" title="Нажмите, чтобы показать" onclick="toggleServer(this)">${'*'.repeat(12)}</span>`;
+}
+function toggleServer(el) {
+    const s = serverHosts[el.dataset.k];
+    if (!s) return;
+    const show = el.dataset.shown !== '1';
+    el.dataset.shown = show ? '1' : '0';
+    el.textContent = show ? s : '*'.repeat(12);
 }
 
 // true when the saved config has at least one enabled node: the compiler builds nothing without one, so
@@ -1119,6 +1202,7 @@ async function loadData() {
     document.querySelector('#sub-table tbody').innerHTML = subHtml || '<tr><td colspan="4" style="color:#64748b">Нет подписок</td></tr>';
 
     let nodeHtml = '';
+    serverHosts = {};
     let dedicatedCount = 0;   // enabled nodes with the "Rules only" flag: the "Dedicated" rule action needs at least one
     Object.entries(cfg.nodes || {}).forEach(([sec, n]) => {
         const isOff = n.enabled === "0";
@@ -1126,7 +1210,7 @@ async function loadData() {
         if (isDed && !isOff) dedicatedCount++;
         const nodeDataJson = JSON.stringify(n).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
         nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}">
-            <td>${esc(prettyNodeTag(n.tag))}${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
+            <td>${esc(prettyNodeTag(n.tag))}${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n) + ', ' + nodeTransport(n))}</td><td>${serverCell(n.server)}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
             <td class="col-actions"><div class="row-actions">
                 <button class="btn btn-sm ${isOff ? 'toggle-off' : 'btn-success'}" title="${isOff ? 'Узел отключён' : 'Узел активен'}" onclick="toggleNode('${esc(sec)}','${isOff ? '1' : '0'}')">${isOff ? '○ Выкл' : '● Вкл'}</button>
                 <button class="btn btn-sm ${isDed ? 'btn-success' : 'toggle-off'}" title="${DED_TITLE}" onclick="toggleNodeDedicated('${esc(sec)}','${isDed ? '0' : '1'}')">${isDed ? '● Dedicated' : '○ Dedicated'}</button>
@@ -1140,7 +1224,7 @@ async function loadData() {
         const isDed = n._sub_ded === "1";
         if (isDed && !isOff) dedicatedCount++;
         const ids = `data-sub="${esc(n._subscription)}" data-tag="${esc(n.tag)}"`;
-        nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}"><td>${esc(prettyNodeTag(n.tag))} <span class="sub-badge">${esc(n._sub_label)}</span>${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n))}</td><td>${esc(maskServer(n.server))}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
+        nodeHtml += `<tr style="${isOff ? 'opacity:.45' : ''}"><td>${esc(prettyNodeTag(n.tag))} <span class="sub-badge">${esc(n._sub_label)}</span>${isDed ? DED_BADGE : ''}</td><td>${esc(protoLabel(n) + ', ' + nodeTransport(n))}</td><td>${serverCell(n.server)}</td><td>${esc(nodePortLabel(n))}</td><td class="node-health" data-tag="${esc(n.tag)}">—</td><td class="node-geo" data-tag="${esc(n.tag)}">—</td>
             <td class="col-actions"><div class="row-actions">
                 <button class="btn btn-sm ${isOff ? 'toggle-off' : 'btn-success'}" ${ids} data-val="${isOff ? '1' : '0'}" title="${isOff ? 'Узел отключён' : 'Узел активен'}" onclick="toggleSubNode(this)">${isOff ? '○ Выкл' : '● Вкл'}</button>
                 <button class="btn btn-sm ${isDed ? 'btn-success' : 'toggle-off'}" ${ids} data-ded="${isDed ? '0' : '1'}" title="${DED_TITLE}" onclick="toggleSubDedicated(this)">${isDed ? '● Dedicated' : '○ Dedicated'}</button>
@@ -1647,49 +1731,72 @@ function parseHy2Ports(list, what) {
 // update (when a newer core exists the ⟳ is underlined and the next click on it starts the update;
 // singbox-core-update does the work, this only starts it) ──
 let corePoll = null;
-const coreState = { running: false, ver: '', latest: null, busy: '' };
+const coreState = { running: false, ver: '', latest: null, busy: '', variant: 'lean' };
+
+// Version with the core variant as a suffix: the lean core already reports "-singa-lean" itself, the full one
+// (the mirrored upstream build) reports the bare version, so "-full" is added.
+const FULL_CORE_HINT = 'Полное ядро занимает около 75 МБ: на устройствах с flash ≤128 МБ места может не хватить. Если места не хватит, прежнее ядро останется на месте.';
+function coreVerLabel(ver) {
+    if (!ver) return '…';
+    if (/-singa-lean$/.test(ver) || /-full$/.test(ver)) return ver;
+    return ver + '-full';
+}
 
 function renderCorePill() {
     const dot = document.getElementById('core-dot'), txt = document.getElementById('core-text');
     const btn = document.getElementById('btn-core-refresh');
     const busy = !!coreState.busy;
-    let t = 'sing-box ' + (coreState.ver || '…');
+    let t = 'sing-box ' + coreVerLabel(coreState.ver);
     let title = coreState.running ? 'Ядро работает. Нажмите, чтобы остановить' : 'Ядро остановлено. Нажмите, чтобы запустить';
     if (busy) { t = 'sing-box: ' + coreState.busy; title = 'Идёт операция с ядром'; }
-    else if (coreState.latest) { t += ' → ' + coreState.latest; }
+    else if (coreState.latest) { t += ' → ' + coreVerLabel(coreState.latest); }
     txt.textContent = t;
     dot.className = 'core-dot ' + (coreState.running ? 'on' : 'off') + (busy ? ' busy' : '');
     dot.title = title; dot.setAttribute('aria-label', title);
     dot.setAttribute('aria-busy', busy ? 'true' : 'false');
-    btn.title = coreState.latest ? 'Доступно обновление ядра. Нажмите ⟳, чтобы обновить (прокси будет перезапущен)' : 'Проверить обновление ядра';
+    btn.title = coreState.latest ? 'Доступно обновление ядра. Нажмите ⟳: обновление или смена варианта (lean / full)' : 'Обновление ядра и выбор варианта (lean / full)';
     btn.classList.toggle('has-update', !!coreState.latest && !busy);
     btn.disabled = busy;
     btn.classList.toggle('spin', busy && !!corePoll);
 }
 
+// ⟳ opens the core window: the variant (by default the installed / chosen one, the other can be picked) and the
+// version it would update to
+let coreChkSeq = 0;
+function coreModalVariant() { return document.querySelector('input[name="core-var"]:checked').value; }
+
 function onCorePillClick(ev) {
     if (corePoll || coreState.busy) return;
-    if (coreState.latest) startCoreUpdate(); else checkCoreUpdate();
+    document.querySelector('input[name="core-var"][value="' + (coreState.variant === 'full' ? 'full' : 'lean') + '"]').checked = true;
+    setModal('core-modal', true);
+    refreshCoreModal();
 }
 
-async function checkCoreUpdate() {
-    coreState.busy = 'проверка…'; renderCorePill();
-    const r = await ubusCall("singbox", "core_update_check");
-    coreState.busy = ''; coreState.latest = null;
-    if (!r || !r.latest) {
-        renderCorePill();
-        alert(errText(r, 'Не удалось проверить обновление ядра'));
-        return;
-    }
+function closeCoreModal() { coreChkSeq++; setModal('core-modal', false); }
+
+async function refreshCoreModal() {
+    const v = coreModalVariant(), seq = ++coreChkSeq;
+    const st = document.getElementById('core-modal-status'), go = document.getElementById('btn-core-go');
+    document.getElementById('core-full-hint').style.display = v === 'full' ? '' : 'none';
+    go.disabled = true; st.textContent = 'Проверка версии…';
+    const r = await ubusCall("singbox", "core_update_check", { variant: v });
+    if (seq !== coreChkSeq) return;                  // the choice changed or the window was closed meanwhile
+    if (!r || !r.latest) { st.textContent = errText(r, 'Не удалось проверить обновление ядра'); return; }
     if (r.current) coreState.ver = r.current;
-    if (r.update) coreState.latest = r.latest;
-    else showToast('Установлена последняя версия: ' + (r.current || coreState.ver));
-    renderCorePill();
+    if (v === coreState.variant) { coreState.latest = r.update ? r.latest : null; renderCorePill(); }
+    if (r.update) {
+        st.textContent = 'Доступно: ' + coreVerLabel(r.latest) + ' (сейчас ' + coreVerLabel(r.current) + ').';
+        go.textContent = v === coreState.variant ? 'Обновить' : 'Установить';
+        go.disabled = false;
+    } else {
+        st.textContent = 'Установлена последняя версия: ' + coreVerLabel(r.current) + '.';
+    }
 }
 
 async function startCoreUpdate() {
-    if (!confirm('Обновить ядро до ' + coreState.latest + '? Прокси будет перезапущен. Если новое ядро не заработает, прежнее вернётся автоматически.')) return;
-    const r = await ubusCall("singbox", "core_update_start");
+    const v = coreModalVariant();
+    closeCoreModal();
+    const r = await ubusCall("singbox", "core_update_start", { variant: v });
     if (!r || r.status !== 'ok') { alert(errText(r, 'Не удалось запустить обновление')); return; }
     coreState.latest = null;
     pollCoreUpdate();
@@ -1891,6 +1998,51 @@ function buildHy2Node(uri) {
     return node;
 }
 
+// ── NaiveProxy extra headers: stored as the share link carries them (percent-encoded "Name: value" lines
+// joined with CRLF); the edit form shows one header per line ──
+function decodeNaiveHeaders(v) {
+    if (!v) return '';
+    try { return decodeURIComponent(v).split(/\r?\n/).filter(Boolean).join('\n'); } catch (e) { return String(v); }
+}
+function encodeNaiveHeaders(text) {
+    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    // encodeURIComponent leaves !'()* alone; the apostrophe is stripped by the UCI writer, so every one is escaped
+    return encodeURIComponent(lines.join('\r\n')).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+// ── NaiveProxy URI parser (DuckSoft): naive+https|quic://[user:pass@]host[:port][?extra-headers=..&padding=..]#name.
+// A lone value before @ is the password (as NekoBox / NaiveGUI read it). padding has no sing-box counterpart:
+// it is ignored; the optional sni parameter is the TLS server name. ──
+function buildNaiveNode(uri) {
+    const m = uri.match(/^naive\+(https|quic):\/\/(?:([^@\/?#]*)@)?(\[[^\]]+\]|[^:\/?#]+)(?::(\d+))?\/?(?:\?([^#]*))?(?:#(.*))?$/i);
+    if (!m) throw new Error("Неверный формат ссылки naive+https:// / naive+quic://");
+    const pct = v => { try { return decodeURIComponent(v); } catch { return v; } };    // "+" stays a plus
+    const host = m[3].replace(/^\[|\]$/g, '');
+    let username = '', password = '';
+    if (m[2]) {
+        const i = m[2].indexOf(':');
+        if (i >= 0) { username = pct(m[2].slice(0, i)); password = pct(m[2].slice(i + 1)); }
+        else password = pct(m[2]);
+    }
+    const q = {};
+    (m[5] || '').split('&').forEach(kv => { if (kv) { const j = kv.indexOf('='); if (j > 0) q[kv.slice(0, j)] = kv.slice(j + 1); } });
+    const port = m[4] || '443';
+    if (+port < 1 || +port > 65535) throw new Error('Порт: ожидается число 1-65535');
+    const node = {
+        type: 'naive',
+        tag: safeDecode(m[6] || '') || `Naive_${host}`,
+        server: host,
+        server_port: port,
+        username,
+        password,
+        sni: q.sni ? pct(q.sni) : ''
+    };
+    if (m[1].toLowerCase() === 'quic') node.quic = '1';
+    if (q['extra-headers']) node.extra_headers = encodeNaiveHeaders(pct(q['extra-headers']));
+    return node;
+}
+
 // decodeURIComponent that does not throw on a bare % (e.g. in a node name like "100% fast")
 function safeDecode(s) {
     try { return decodeURIComponent(s.replace(/%(?![0-9a-fA-F]{2})/g, '%25')); } catch (e) { return s; }
@@ -1927,10 +2079,132 @@ function buildVlessNode(uri) {
 }
 
 // One link / config → node (the kind is recognised by the start of the text)
+// masque:// share link (the Leadaxe ecosystem: LxBox, singbox-launcher; contract registry protocols/masque.json):
+//   masque://<private key, base64 SEC1 DER>@host[:443]?publickey=<base64 PKIX DER>&address=<ip[,ip6]>
+//           [&profile=cloudflare][&vhttp=h3|h2|auto][&sni=][&mtu=]#tag
+// "+" in the base64 values is literal (never a space); a missing vhttp means h3 (the apps' convention, the core
+// itself would pick auto). idle_timeout / keep_alive / disable_sni / insecure are not kept, singA has no fields for them.
+function parseMasqueUri(line) {
+    let rest = String(line).trim().replace(/^masque:\/\//i, '');
+    let tag = '';
+    let i = rest.indexOf('#');
+    if (i >= 0) { tag = rest.slice(i + 1); try { tag = decodeURIComponent(tag); } catch {} rest = rest.slice(0, i); }
+    let query = '';
+    i = rest.indexOf('?');
+    if (i >= 0) { query = rest.slice(i + 1); rest = rest.slice(0, i); }
+    const at = rest.lastIndexOf('@');          // a raw "/" inside the key is legal, so cut at the LAST "@"
+    const userinfo = at >= 0 ? rest.slice(0, at) : '';
+    const hostport = (at >= 0 ? rest.slice(at + 1) : rest).replace(/\/.*$/, '');
+    const pd = v => v.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const q = {};
+    query.split('&').forEach(kv => {
+        if (!kv) return;
+        const e = kv.indexOf('=');
+        q[(e < 0 ? kv : kv.slice(0, e)).toLowerCase()] = pd(e < 0 ? '' : kv.slice(e + 1));
+    });
+    const hp = splitHostPort(hostport);
+    const profile = (q.profile || 'cloudflare').toLowerCase();
+    if (profile !== 'cloudflare') throw new Error('MASQUE: поддерживается только profile=cloudflare (WARP)');
+    const node = {
+        type: 'masque', tag: tag.replace(/[\u0000-\u001f]/g, '').trim(),
+        server: hp[0], server_port: hp[1] || '443',
+        private_key: stripPem(pd(userinfo) || q.private_key || q.privatekey),
+        peer_public_key: stripPem(q.publickey || q.public_key),
+        local_address: (q.address || '').split(/[,\s]+/).filter(Boolean).join(', '),
+    };
+    const vh = (q.vhttp || '').toLowerCase();
+    node.vhttp = vh === 'h2' || vh === 'auto' ? vh : 'h3';
+    if (q.sni) node.sni = q.sni;
+    if (/^\d+$/.test(q.mtu || '')) node.mtu = q.mtu;
+    if (!node.server) throw new Error('MASQUE: в ссылке нет адреса сервера');
+    if (!node.private_key) throw new Error('MASQUE: в ссылке нет приватного ключа');
+    if (!node.peer_public_key) throw new Error('MASQUE: в ссылке нет publickey');
+    if (!node.local_address) throw new Error('MASQUE: в ссылке нет address (адреса внутри туннеля)');
+    if (!node.tag) node.tag = 'masque-' + node.server + '-' + node.server_port;
+    return node;
+}
+
+// MASQUE (WARP over HTTP/3 or HTTP/2). Accepts the usque config.json (what `warpscout scan -p masque[-h2]
+// -conf usque.json` writes: private_key, endpoint_v4/v6, endpoint_h2_v4/v6, endpoint_pub_key in PEM, ipv4, ipv6)
+// and a sing-box-lx `masque` outbound object (or a config whose outbounds hold one). Returns null for any
+// other JSON (an Amnezia .vpn, for instance), so the caller can go on.
+function stripPem(v) {
+    return String(v || '').replace(/-----(BEGIN|END)[^-]*-----/g, '').replace(/\s+/g, '');
+}
+// "1.2.3.4", "1.2.3.4:443", "[2606::1]:443", "2606::1" -> [host, port|'']
+function splitHostPort(v) {
+    v = String(v || '').trim();
+    let m = v.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (m) return [m[1], m[2] || ''];
+    m = v.match(/^([^:]+):(\d+)$/);
+    if (m) return [m[1], m[2]];
+    return [v, ''];
+}
+function buildMasqueNode(text) {
+    let data;
+    try { data = JSON.parse(text); } catch { return null; }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    let ob = null;
+    if (data.type === 'masque') ob = data;
+    else if (Array.isArray(data.outbounds)) ob = data.outbounds.find(o => o && o.type === 'masque') || null;
+
+    let node;
+    if (ob) {
+        if (ob.profile && ob.profile !== 'cloudflare') throw new Error('Поддерживается только profile=cloudflare (WARP)');
+        const tls = (ob.tls && typeof ob.tls === 'object') ? ob.tls : {};
+        // pre-lx.30 shape: network = h3/h2, flat sni
+        const vh = ob.vhttp || (ob.network === 'h3' || ob.network === 'h2' ? ob.network : '');
+        node = {
+            type: 'masque', tag: ob.tag ? String(ob.tag) : '',
+            server: String(ob.server || ''), server_port: String(ob.server_port || 443),
+            private_key: stripPem(ob.private_key), peer_public_key: stripPem(ob.public_key),
+            local_address: [ob.ip, ob.ipv6].filter(Boolean).join(', '),
+        };
+        if (vh === 'h3' || vh === 'h2') node.vhttp = vh;
+        const sni = tls.server_name || ob.sni;
+        if (sni) node.sni = String(sni);
+        if (ob.mtu) node.mtu = String(ob.mtu);
+    } else if (data.endpoint_pub_key !== undefined || (data.private_key && (data.endpoint_v4 || data.endpoint_v6 || data.endpoint_h2_v4 || data.endpoint_h2_v6))) {
+        // warpscout writes the scanned address into ONE field and leaves the rest at usque's defaults:
+        //  - an HTTP/2 run fills endpoint_h2_v4/v6 (omitted otherwise) and leaves endpoint_v4/v6 at the defaults;
+        //  - an HTTP/3 run fills endpoint_v4 or endpoint_v6 by the address family, the other stays the default.
+        // So the h2 pair marks an h2 config, and in h3 the scanned address is the one that differs from the default.
+        const DEF_V4 = '162.159.198.2', DEF_V6 = '2606:4700:104::2';
+        const h2ep = data.endpoint_h2_v4 || data.endpoint_h2_v6;
+        let h3 = '';
+        if (!h2ep) {
+            const v4 = data.endpoint_v4 || '', v6 = data.endpoint_v6 || '';
+            h3 = (v4 && v4 !== DEF_V4) ? v4 : (v6 && v6 !== DEF_V6) ? v6 : (v4 || v6);
+        }
+        const ep = splitHostPort(h2ep || h3);
+        node = {
+            type: 'masque', tag: '',
+            server: ep[0], server_port: ep[1] || '443',
+            private_key: stripPem(data.private_key), peer_public_key: stripPem(data.endpoint_pub_key),
+            local_address: [data.ipv4, data.ipv6].filter(Boolean).join(', '),
+        };
+        if (h2ep) node.vhttp = 'h2';
+    } else {
+        return null;
+    }
+    if (!node.server) throw new Error('MASQUE: адрес endpoint\'а не найден');
+    if (!node.private_key) throw new Error('MASQUE: приватный ключ не найден');
+    if (!node.peer_public_key) throw new Error('MASQUE: публичный ключ endpoint\'а не найден');
+    if (!node.local_address) throw new Error('MASQUE: не найдены адреса внутри туннеля (ipv4 / ipv6)');
+    if (!node.tag) node.tag = 'WARP_MASQUE_' + node.server_port;
+    return node;
+}
+
 async function buildNodeFromText(text) {
     const t = String(text).trim();
+    if (t.startsWith('{')) {
+        const mq = buildMasqueNode(t);
+        if (mq) return mq;
+    }
+    if (/^masque:\/\//i.test(t)) return parseMasqueUri(t);
     if (/^vless:\/\//i.test(t)) return buildVlessNode(t);
     if (/^(hysteria2|hy2):\/\//i.test(t)) return buildHy2Node(t);
+    if (/^naive\+(https|quic):\/\//i.test(t)) return buildNaiveNode(t);
     return parseVpnPayload(t);        // vpn:// link, raw .vpn text, JSON, INI
 }
 
@@ -1942,7 +2216,7 @@ function splitImportText(text) {
     const flush = () => { if (ini !== null && ini.trim()) items.push(ini.trim()); ini = null; };
     for (const line of String(text).split(/\r?\n/)) {
         const t = line.trim();
-        if (/^(vless|hysteria2|hy2|vpn):\/\//i.test(t)) { flush(); items.push(t); recognised = true; }
+        if (/^(vless|hysteria2|hy2|masque|naive\+https|naive\+quic|vpn):\/\//i.test(t)) { flush(); items.push(t); recognised = true; }
         else if (/^\[Interface\]/i.test(t)) { flush(); ini = t + '\n'; recognised = true; }
         else if (ini !== null) ini += line + '\n';
         else if (t) items.push(t);
@@ -1973,7 +2247,7 @@ async function pasteImportClipboard(manual) {
     const ta = document.getElementById('import-text');
     try {
         const clip = (await navigator.clipboard.readText()) || '';
-        const looks = /^\s*(vless|hysteria2|hy2|vpn):\/\//im.test(clip) || /^\s*\[Interface\]/im.test(clip);
+        const looks = /^\s*(vless|hysteria2|hy2|masque|naive\+https|naive\+quic|vpn):\/\//im.test(clip) || /^\s*\[Interface\]/im.test(clip) || /"endpoint_pub_key"|"type"\s*:\s*"masque"/.test(clip);
         if (manual) {
             if (!clip.trim()) { showToast('Буфер обмена пуст'); return; }
             ta.value = (ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' : '') + clip;
@@ -2041,8 +2315,8 @@ async function runImport() {
 <div id="import-modal" class="modal-overlay" style="display:none">
     <div class="modal" style="width:640px">
         <h3>Импорт узлов</h3>
-        <div style="color:#94a3b8;font-size:.85rem;margin-bottom:10px">Вставьте ссылки <b>vless://</b>, <b>hy2://</b> / <b>hysteria2://</b>, <b>vpn://</b> (Amnezia) - по одной в строке, или текст конфига AmneziaWG / WireGuard / <b>WARP</b> (с <code>[Interface]</code> и <code>[Peer]</code>). Либо выберите один или несколько файлов.</div>
-        <textarea id="import-text" rows="8" spellcheck="false" placeholder="vless://...&#10;hy2://...&#10;vpn://...&#10;[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;..." style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem"></textarea>
+        <div style="color:#94a3b8;font-size:.85rem;margin-bottom:10px">Вставьте ссылки <b>vless://</b>, <b>hy2://</b>, <b>naive+https://</b> по одной в строке, или текст конфига AmneziaVPN/WARP. Либо выберите один или несколько файлов .conf/.vpn.</div>
+        <textarea id="import-text" rows="8" spellcheck="false" placeholder="vless://...&#10;hy2://...&#10;naive+https://...&#10;masque://...&#10;vpn://...&#10;[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;..." style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem"></textarea>
         <input type="file" id="import-files" multiple style="display:none" accept=".vpn,.conf,.json,.txt,text/plain" onchange="onImportFiles(event)">
         <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
             <button class="btn btn-sm btn-muted" onclick="document.getElementById('import-files').click()">Выбрать файлы…</button>
@@ -2052,6 +2326,20 @@ async function runImport() {
         <div class="modal-footer">
             <button class="btn btn-muted" onclick="closeImportModal()">Отмена</button>
             <button class="btn btn-success" id="btn-import-go" onclick="runImport()">Импортировать</button>
+        </div>
+    </div>
+</div>
+<div id="core-modal" class="modal-overlay" style="display:none">
+    <div class="modal" style="width:520px">
+        <h3>Обновление ядра</h3>
+        <label style="display:block;margin:6px 0"><input type="radio" name="core-var" value="lean" onchange="refreshCoreModal()"> <b>lean</b> — компактная сборка, около 43 МБ, без NaiveProxy</label>
+        <label style="display:block;margin:6px 0"><input type="radio" name="core-var" value="full" onchange="refreshCoreModal()"> <b>full</b> — полная сборка апстрима, около 75 МБ, с NaiveProxy</label>
+        <div id="core-full-hint" class="hint" style="display:none;color:#fbbf24">Полное ядро занимает около 75 МБ: на устройствах с flash ≤128 МБ места может не хватить. Если места не хватит, прежнее ядро останется на месте.</div>
+        <div id="core-modal-status" style="margin-top:10px;color:#94a3b8;font-size:.9rem"></div>
+        <div class="hint" style="margin-top:6px">Прокси будет перезапущен. Если новое ядро не заработает, прежнее вернётся автоматически.</div>
+        <div class="modal-footer">
+            <button class="btn btn-muted" onclick="closeCoreModal()">Закрыть</button>
+            <button class="btn btn-success" id="btn-core-go" onclick="startCoreUpdate()" disabled>Обновить</button>
         </div>
     </div>
 </div>
@@ -2134,6 +2422,24 @@ async function runImport() {
                 </div>
             </div>
             <div class="form-group"><label>MTU (WARP: 1280)</label><input type="text" id="edit-mtu"></div>
+        </div>
+        <div id="edit-masque-fields" style="display:none">
+            <div class="form-group"><label>Private Key (base64 DER, EC)</label><input type="text" id="edit-masque-privkey"></div>
+            <div class="form-group"><label>Public Key endpoint'а (base64 DER)</label><input type="text" id="edit-masque-pubkey"></div>
+            <div class="form-group"><label>Local Address (IPv4 и/или IPv6 внутри туннеля, через запятую)</label><input type="text" id="edit-masque-localaddr" placeholder="172.16.0.2/32, 2606:4700:110:…/128"></div>
+            <div class="form-group"><label>HTTP-версия (h3 — QUIC, h2 — TCP:443 для сетей, режущих UDP)</label>
+                <select id="edit-masque-vhttp"><option value="auto">auto (h3, при отказе h2)</option><option value="h3">h3</option><option value="h2">h2</option></select>
+            </div>
+            <div class="form-group"><label>SNI (пусто = по умолчанию ядра; подойдёт любой нейтральный хост)</label><input type="text" id="edit-masque-sni" placeholder="www.apple.com"></div>
+            <div class="form-group"><label>MTU (пусто = 1280)</label><input type="text" id="edit-masque-mtu" placeholder="1280"></div>
+            <div style="color:#94a3b8;font-size:.85rem">MASQUE (WARP) — ядро sing-box-lx 1.14.0-lx.32+.</div>
+        </div>
+        <div id="edit-naive-fields" style="display:none">
+            <div class="form-group"><label>Логин</label><input type="text" id="edit-naive-username" autocomplete="off"></div>
+            <div class="form-group"><label>Пароль</label><input type="text" id="edit-naive-password" autocomplete="off"></div>
+            <div class="form-group"><label>SNI (пусто = адрес сервера)</label><input type="text" id="edit-naive-sni"></div>
+            <div class="form-group"><label><input type="checkbox" id="edit-naive-quic"> QUIC (HTTP/3, UDP) вместо HTTP/2 (TCP)</label></div>
+            <div class="form-group"><label>Дополнительные заголовки (по одному на строке, «Имя: значение»)</label><textarea id="edit-naive-headers" rows="3" spellcheck="false" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem"></textarea></div>
         </div>
         <div id="edit-hy2-fields" style="display:none">
             <div class="form-group"><label>Пароль (auth)</label><input type="text" id="edit-hy2-password"></div>

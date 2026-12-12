@@ -16,7 +16,7 @@ package.path = package.path .. ";/usr/lib/singbox/?.lua"
 local C = require "common"
 
 local STATE      = "/var/run/singbox_watchdog.state"
-local INTERVAL   = 180     -- seconds between checks (~15-20 MB/day with a 32 KB fetch)
+local INTERVAL   = 60      -- seconds between checks (~45 MB/day with a 32 KB fetch); a dead node is noticed in at most ~75 s
 local RETRY      = 15      -- seconds before the confirming second check
 local COOLDOWN   = 900     -- seconds a rotation is held before the auto group is given another go
 local QUARANTINE = 3600    -- seconds a node that failed the check is not chosen again
@@ -69,6 +69,7 @@ end
 
 -- ── state ──────────────────────────────────────────────────────────────────
 local st = { ts = 0, ok = "", bytes = 0, node = "", pinned = "", action = "", action_ts = 0 }
+local action_failed = false  -- the last action is a failure note ("no working node"): dropped on the next passing check
 local bad = {}          -- tag → time of the last failed deep check
 local pinned, pinned_ts = nil, 0
 
@@ -82,8 +83,8 @@ local function save()
     os.rename(STATE .. ".tmp", STATE)
 end
 
-local function act(text)
-    st.action, st.action_ts = text, os.time()
+local function act(text, failed)
+    st.action, st.action_ts, action_failed = text, os.time(), failed and true or false
     log(text)
 end
 
@@ -142,14 +143,16 @@ local function cycle()
     st.ts, st.ok, st.bytes = os.time(), ok and "1" or "0", bytes
 
     if ok then
+        -- recovered: a failure note would stay in the panel next to the green check for 15 minutes
+        if action_failed then st.action, st.action_ts, action_failed = "", 0, false end
         if pinned and os.time() - pinned_ts >= COOLDOWN then back_to_auto() end
         save()
         return
     end
 
     bad[snap.active] = os.time()
-    if not snap.members then
-        act("проверка не пройдена, переключаться некуда (один узел): " .. snap.active)
+    if not snap.members or #snap.members < 2 then
+        act("проверка не пройдена, переключаться некуда (один узел): " .. snap.active, true)
         save()
         return
     end
@@ -159,7 +162,7 @@ local function cycle()
         st.ts, st.ok, st.bytes = os.time(), "1", to_bytes
         act("проверка не пройдена на " .. snap.active .. ", переключено на " .. to)
     else
-        act("проверка не пройдена на " .. snap.active .. ", другой рабочий узел не найден")
+        act("проверка не пройдена на " .. snap.active .. ", другой рабочий узел не найден", true)
     end
     save()
 end

@@ -348,6 +348,15 @@ function M.wg_key(v)
     return false, "ключ должен быть в base64, 44 символа (оканчивается на =)"
 end
 
+-- MASQUE (Cloudflare WARP) key: base64 of a DER structure, as usque / the WARP registration writes it
+-- (private_key = SEC1 EC key, ~164 chars; endpoint public key = PKIX P-256, ~124 chars). Only the
+-- shape is checked here; the core parses the DER itself and `sing-box check` has the last word.
+function M.masque_key(v)
+    local s = tostring(v or "")
+    if #s >= 60 and #s <= 400 and s:match("^[A-Za-z0-9+/]+=?=?$") then return true end
+    return false, "ключ должен быть в base64 (DER), без заголовков PEM"
+end
+
 -- Non-negative integer in [min, max]; empty = not set.
 function M.uint(v, min, max)
     if v == nil or v == "" then return true end
@@ -497,6 +506,44 @@ function M.cps(v)
     if #s > 2048 or not s:match("^[%w <>%.%-_=:/%+,]+$") then
         return false, "ожидается CPS-строка вида <b 0x…><r 16> (до 2048 символов)"
     end
+    return true
+end
+
+-- NaiveProxy extra headers, stored the way the share link carries them: the percent-encoded form of
+-- "Name: value" lines joined with CRLF. → { [name] = value } (nil when there are none), or nil, message.
+-- The same function reads the value for the compiler and judges it for rpcd, so they cannot disagree.
+local HEADER_NAME = "^[%w!#$%%&'*+%-.^_`|~]+$"
+function M.parse_extra_headers(v)
+    local s = tostring(v or "")
+    if s == "" then return nil end
+    if #s > 2048 then return nil, "extra-headers: не длиннее 2048 символов" end
+    if s:find("[^%w%%%-%._~!*'()+:,;=/@$&?]") then return nil, "extra-headers: ожидается строка в percent-кодировке" end
+    for pos in s:gmatch("()%%") do
+        if not s:sub(pos + 1, pos + 2):match("^%x%x$") then
+            return nil, "extra-headers: некорректная percent-последовательность"
+        end
+    end
+    local dec = s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+    local out, n = {}, 0
+    for line in (dec:gsub("\r", "") .. "\n"):gmatch("([^\n]*)\n") do
+        if line ~= "" then
+            if line:find("[%c]") then return nil, "extra-headers: управляющие символы в заголовке" end
+            local name, value = line:match("^([^:]+):%s*(.*)$")
+            if not name or not name:match(HEADER_NAME) then
+                return nil, "extra-headers: ожидается «Имя: значение», строка «" .. line:sub(1, 40) .. "»"
+            end
+            if not out[name] then n = n + 1 end
+            if n > 16 then return nil, "extra-headers: не больше 16 заголовков" end
+            out[name] = value
+        end
+    end
+    if n == 0 then return nil end
+    return out
+end
+
+function M.extra_headers(v)
+    local _, err = M.parse_extra_headers(v)
+    if err then return false, err end
     return true
 end
 

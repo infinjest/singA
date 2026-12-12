@@ -3,8 +3,8 @@
 # Runs the compiler for every route_mode (1, 2, 3) and validates the compiled
 # sing-box JSON via `sing-box check`.
 # Doesn't touch the user's existing nodes — adds three temporary dummy nodes
-# (VLESS → sb.outbounds, AmneziaWG 2.0 and 3.1 → sb.endpoints, different
-# compiler branches), removes them afterwards, and restores route_mode and the SRS
+# (VLESS, MASQUE and NaiveProxy → sb.outbounds, AmneziaWG 2.0 and 3.1 → sb.endpoints,
+# different compiler branches), removes them afterwards, and restores route_mode and the SRS
 # files once the test is done.
 #
 # Usage: sh compiler-test.sh [--verbose]
@@ -27,6 +27,8 @@ COMPILED_JSON="/var/run/sing-box_running.json"
 TEST_SECTION_VLESS="__json_valid_test_vless"
 TEST_SECTION_AWG="__json_valid_test_awg"
 TEST_SECTION_AWG3="__json_valid_test_awg3"
+TEST_SECTION_MASQUE="__json_valid_test_masque"
+TEST_SECTION_NAIVE="__json_valid_test_naive"
 TEST_SECTION_RULE="__json_valid_test_rule"
 TEST_SECTION_BT="__json_valid_test_bt"
 TEST_SECTION_DEDRULE="__json_valid_test_dedrule"
@@ -44,6 +46,8 @@ cleanup() {
     uci -q delete singbox.${TEST_SECTION_VLESS} 2>/dev/null
     uci -q delete singbox.${TEST_SECTION_AWG} 2>/dev/null
     uci -q delete singbox.${TEST_SECTION_AWG3} 2>/dev/null
+    uci -q delete singbox.${TEST_SECTION_MASQUE} 2>/dev/null
+    uci -q delete singbox.${TEST_SECTION_NAIVE} 2>/dev/null
     uci -q delete singbox.${TEST_SECTION_RULE} 2>/dev/null
     uci -q delete singbox.${TEST_SECTION_BT} 2>/dev/null
     uci -q delete singbox.main.log_level 2>/dev/null
@@ -123,6 +127,43 @@ for kv in jc=4 jmin=10 jmax=50 s1=55 s2=42 s3=40 s4=12 h1=1 h2=2 h3=3 h4=4 \
 done
 uci set singbox.${TEST_SECTION_AWG3}.enabled="1"
 
+# MASQUE (WARP over CONNECT-IP): an outbound, not an endpoint. The keys are a throwaway P-256 pair (base64 DER,
+# the format usque / the WARP registration writes): the core parses them at `sing-box check`, so they must be
+# well-formed. On a core older than sing-box-lx 1.14.0-lx.32 the compiler skips the node (a warning in syslog).
+uci set singbox.${TEST_SECTION_MASQUE}=node
+uci set singbox.${TEST_SECTION_MASQUE}.type="masque"
+uci set singbox.${TEST_SECTION_MASQUE}.tag="json-valid-test-masque"
+uci set singbox.${TEST_SECTION_MASQUE}.server="162.159.198.2"
+uci set singbox.${TEST_SECTION_MASQUE}.server_port="443"
+uci set singbox.${TEST_SECTION_MASQUE}.private_key="MHcCAQEEIO8aB60eNLhrlbrK4FJalqV360EohNPCOkGRvJGGRw6foAoGCCqGSM49AwEHoUQDQgAEKQ9fFZgXzCJVZRGOnR0pU/mPf5DELNBff4XlEVfGOAvbgJs+4gpXeN1Ds/kFeR6SQQk7p1FFEvr6LDHRGhuv8A=="
+uci set singbox.${TEST_SECTION_MASQUE}.peer_public_key="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcU3qD1Ffdqcmkk42EchfB5gFD488BL2LhFBv509Py4N9Geeztp/zyz32w9aGNycgNYW5Keqr/M4aq1eh3TldwQ=="
+uci set singbox.${TEST_SECTION_MASQUE}.local_address="172.16.0.2/32, 2606:4700:110:8a36:df92:102a:9602:fa18/128"
+uci set singbox.${TEST_SECTION_MASQUE}.vhttp="h2"
+uci set singbox.${TEST_SECTION_MASQUE}.sni="www.apple.com"
+uci set singbox.${TEST_SECTION_MASQUE}.mtu="1280"
+uci set singbox.${TEST_SECTION_MASQUE}.enabled="1"
+# does the installed core take the node? (same rule as the compiler: (1,14,0,32) or newer, unknown = yes)
+MASQUE_EXPECTED=$("$SING_BOX_BIN" version 2>/dev/null | head -n1 | awk '{
+    if (match($0, /[0-9]+\.[0-9]+\.[0-9]+-lx\.[0-9]+/)) {
+        split(substr($0, RSTART, RLENGTH), p, /[.-]/)   # 1 14 4 lx 36
+        v = (p[1] > 1) || (p[1] == 1 && (p[2] > 14 || (p[2] == 14 && (p[3] > 0 || p[5] >= 32))))
+        print v ? 1 : 0
+    } else print 1 }')
+# NaiveProxy (0.11.1): every field the panel can set. A core built without NaiveProxy (the lean one) gets the
+# node left out by the compiler, so the check below still passes; the full core has to accept the fields as
+# the compiler writes them. extra_headers is the percent-encoded "X-Test: 1" CRLF "X-Other: 2".
+uci set singbox.${TEST_SECTION_NAIVE}=node
+uci set singbox.${TEST_SECTION_NAIVE}.type="naive"
+uci set singbox.${TEST_SECTION_NAIVE}.tag="json-valid-test-naive"
+uci set singbox.${TEST_SECTION_NAIVE}.server="naive.example.org"
+uci set singbox.${TEST_SECTION_NAIVE}.server_port="443"
+uci set singbox.${TEST_SECTION_NAIVE}.username="user"
+uci set singbox.${TEST_SECTION_NAIVE}.password="pass"
+uci set singbox.${TEST_SECTION_NAIVE}.quic="1"
+uci set singbox.${TEST_SECTION_NAIVE}.sni="front.example.org"
+uci set singbox.${TEST_SECTION_NAIVE}.extra_headers="X-Test%3A%201%0D%0AX-Other%3A%202"
+uci set singbox.${TEST_SECTION_NAIVE}.enabled="1"
+
 # A routing exception and a source/BitTorrent rule: they must be compiled in EVERY route mode
 uci set singbox.${TEST_SECTION_RULE}=custom_rule
 uci set singbox.${TEST_SECTION_RULE}.domain="route-test.example.org"
@@ -164,9 +205,22 @@ for MODE in 1 2 3; do
     fi
 
     if "$SING_BOX_BIN" check -c "$COMPILED_JSON" >/tmp/sb_check_mode${MODE}.log 2>&1; then
-        ok "route_mode=$MODE: compiled JSON is valid (VLESS outbound + AmneziaWG 2.0 and 3.1 endpoints)"
+        ok "route_mode=$MODE: compiled JSON is valid (VLESS, MASQUE and NaiveProxy outbounds + AmneziaWG 2.0 and 3.1 endpoints)"
     else
         fail "route_mode=$MODE: sing-box check failed" "$(cat /tmp/sb_check_mode${MODE}.log)"
+    fi
+    # the MASQUE node reaches the config in the shape the core documents (or is skipped on an old core)
+    if [ "$MASQUE_EXPECTED" = "1" ]; then
+        if grep -q '"type": *"masque"' "$COMPILED_JSON" && grep -q '"profile": *"cloudflare"' "$COMPILED_JSON" \
+            && grep -q '"vhttp": *"h2"' "$COMPILED_JSON" && grep -q '"server_name": *"www.apple.com"' "$COMPILED_JSON"; then
+            ok "route_mode=$MODE: MASQUE outbound is compiled (profile, vhttp, tls.server_name)"
+        else
+            fail "route_mode=$MODE: MASQUE outbound missing from the config"
+        fi
+    elif grep -q '"type": *"masque"' "$COMPILED_JSON"; then
+        fail "route_mode=$MODE: MASQUE outbound compiled for a core that is too old for it"
+    else
+        ok "route_mode=$MODE: MASQUE node skipped, the core is older than sing-box-lx 1.14.0-lx.32"
     fi
     # routing exception, source-port / BitTorrent rules and the node-probe path exist in every mode
     if grep -q 'route-test.example.org' "$COMPILED_JSON"; then
@@ -187,6 +241,35 @@ for MODE in 1 2 3; do
     fi
     rm -f /tmp/compiler_mode${MODE}.log /tmp/sb_check_mode${MODE}.log /tmp/rules_mode${MODE}.log
 done
+
+echo ""
+echo "── NaiveProxy (0.11.1) ──────────────────────────────────────"
+uci set singbox.main.route_mode="2"
+uci commit singbox
+if "$COMPILER" >/tmp/compiler_naive.log 2>&1 && [ -s "$COMPILED_JSON" ]; then
+    if "$SING_BOX_BIN" version 2>/dev/null | grep -q 'with_naive_outbound'; then
+        if grep -q '"type": *"naive"' "$COMPILED_JSON" && grep -q '"quic": *true' "$COMPILED_JSON" \
+            && grep -q '"X-Test": *"1"' "$COMPILED_JSON" && grep -q '"server_name": *"front.example.org"' "$COMPILED_JSON"; then
+            ok "naive outbound is in the config (quic, extra_headers, server_name)"
+        else
+            fail "naive outbound is missing or incomplete in the config" "$(grep -n 'naive' "$COMPILED_JSON" | head -5)"
+        fi
+        if "$SING_BOX_BIN" check -c "$COMPILED_JSON" >/tmp/sb_check_naive.log 2>&1; then
+            ok "naive: sing-box check accepts the compiled outbound"
+        else
+            fail "naive: sing-box check failed" "$(cat /tmp/sb_check_naive.log)"
+        fi
+    else
+        if grep -q '"type": *"naive"' "$COMPILED_JSON"; then
+            fail "naive node compiled for a core without NaiveProxy (it would break the whole config)"
+        else
+            ok "core without NaiveProxy (lean): the naive node is left out and the config stays valid"
+        fi
+    fi
+else
+    fail "naive: compiler exited with error" "$(cat /tmp/compiler_naive.log)"
+fi
+rm -f /tmp/compiler_naive.log /tmp/sb_check_naive.log
 
 echo ""
 echo "── Log level ────────────────────────────────────────────────"
@@ -359,6 +442,22 @@ else
             fail "all nodes dedicated: expected proxy-auto and no dedicated group"
         fi
     fi
+    # one enabled node: it still sits behind a urltest group (ping / health history of the table and the header)
+    FIRST=1
+    for sec in $(uci -X show singbox 2>/dev/null | awk -F'[.=]' '/^singbox\.[^.]+=node$/ {print $2}'); do
+        uci set singbox.$sec.dedicated="0"
+        if [ "$FIRST" = "1" ]; then FIRST=0; uci set singbox.$sec.enabled="1"; else uci set singbox.$sec.enabled="0"; fi
+    done
+    uci commit singbox
+    ded_compile "single enabled node"
+    if [ "$DED_OK" = "1" ]; then
+        if grep -q '"tag": *"proxy-auto"' "$COMPILED_JSON"; then ok "single node: behind the proxy-auto urltest group"; else fail "single node: no proxy-auto group"; fi
+    fi
+    # no enabled node at all: exit code 2 (the init script stops the core on it)
+    for sec in $(uci -X show singbox 2>/dev/null | awk -F'[.=]' '/^singbox\.[^.]+=node$/ {print $2}'); do uci set singbox.$sec.enabled="0"; done
+    uci commit singbox
+    "$COMPILER" >/dev/null 2>&1; RC=$?
+    if [ "$RC" = "2" ]; then ok "no enabled nodes: compiler exits with code 2"; else fail "no enabled nodes: expected exit code 2, got $RC"; fi
     uci import singbox < "$DED_BACKUP" 2>/dev/null
     uci commit singbox
     rm -f "$DED_BACKUP"

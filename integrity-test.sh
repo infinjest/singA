@@ -102,7 +102,7 @@ else
 fi
 
 # every rpcd method the panel calls must be allowed by the ACL, or it fails with a bare "permission denied"
-for m in get_node_health get_stats update_rules core_update_status core_update_check core_update_start node_probe_start node_probe_status toggle_sub_dedicated import_hosts; do
+for m in get_node_health get_stats update_rules core_update_status core_update_check core_update_start node_probe_start node_probe_status toggle_sub_dedicated toggle_all_sub_nodes import_hosts; do
     if grep -q "\"$m\"" /usr/share/rpcd/acl.d/singbox.json 2>/dev/null; then
         ok "ACL allows $m"
     else
@@ -199,6 +199,25 @@ if echo "$RES" | grep -q "error"; then
     ok "add_node rejects a malformed VLESS id"
 else
     fail "add_node accepted a VLESS id with a space" "$RES"
+fi
+RES=$(ubus_call "add_node" '{"node":{"tag":"t","type":"naive","server":"1.2.3.4","server_port":"443","password":"p","extra_headers":"bad%zz"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_node rejects malformed NaiveProxy extra_headers"
+else
+    fail "add_node accepted NaiveProxy extra_headers with a broken percent sequence" "$RES"
+fi
+RES=$(ubus_call "add_node" '{"node":{"tag":"t","type":"naive","server":"1.2.3.4","server_port":"443","quic":"2"}}')
+if echo "$RES" | grep -q "error"; then
+    ok "add_node rejects NaiveProxy quic outside 0/1"
+else
+    fail "add_node accepted NaiveProxy quic=2" "$RES"
+fi
+# the core variant is reported for the panel's core widget
+RES=$(ubus_call "status" '{}')
+if echo "$RES" | grep -q '"core_variant": *"\(lean\|full\)"'; then
+    ok "status reports core_variant"
+else
+    fail "status has no core_variant" "$RES"
 fi
 
 # add_rule rejects missing outbound

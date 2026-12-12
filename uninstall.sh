@@ -72,6 +72,13 @@ rm -rf /tmp/sb-rules.*
 # 7. Cron lines
 echo "[singA] Removing cron jobs..."
 if [ -f /etc/crontabs/root ]; then
+    # the subscription schedule survives a reinstall: it is kept in UCI (install.sh puts the line back)
+    if [ "$PURGE" != "1" ] && command -v uci >/dev/null 2>&1 && [ -f /etc/config/singbox ]; then
+        SUB_LINE=$(grep 'singbox-sub-updater' /etc/crontabs/root | head -n1 | awk '{print $1" "$2" "$3" "$4" "$5}')
+        if [ -n "$SUB_LINE" ]; then
+            uci set singbox.main.sub_cron="$SUB_LINE" 2>/dev/null && uci commit singbox 2>/dev/null
+        fi
+    fi
     sed -i -e '/update-rules\.sh/d' -e '/singbox-sub-updater/d' /etc/crontabs/root
 fi
 

@@ -11,7 +11,7 @@ local method = arg[1]
 local action = arg[2]
 
 if method == "list" then
-    print('{"status":{},"get_config":{},"add_node":{"node":"table"},"del_node":{"section":"string"},"edit_node":{"section":"string","node":"table"},"set_settings":{"settings":"table"},"add_rule":{"rule":"table"},"del_rule":{"section":"string"},"set_sub_cron":{"schedule":"string"},"toggle_sub_node":{"subscription":"string","tag":"string","enabled":"string"},"toggle_sub_dedicated":{"subscription":"string","tag":"string","dedicated":"string"},"add_host":{"host":"table"},"import_hosts":{"text":"string"},"del_host":{"section":"string"},"add_subscription":{"label":"string","url":"string"},"update_sub":{"section":"string"},"apply":{},"update_rules":{},"check_connectivity":{},"get_running_config":{},"get_log":{},"get_active_node":{},"get_node_health":{},"get_stats":{},"node_probe_start":{},"node_probe_status":{},"core_update_check":{},"core_update_start":{},"core_update_status":{}}')
+    print('{"status":{},"get_config":{},"add_node":{"node":"table"},"del_node":{"section":"string"},"edit_node":{"section":"string","node":"table"},"set_settings":{"settings":"table"},"add_rule":{"rule":"table"},"del_rule":{"section":"string"},"set_sub_cron":{"schedule":"string"},"toggle_sub_node":{"subscription":"string","tag":"string","enabled":"string"},"toggle_all_sub_nodes":{"enabled":"string"},"toggle_sub_dedicated":{"subscription":"string","tag":"string","dedicated":"string"},"add_host":{"host":"table"},"import_hosts":{"text":"string"},"del_host":{"section":"string"},"add_subscription":{"label":"string","url":"string"},"update_sub":{"section":"string"},"apply":{},"update_rules":{},"check_connectivity":{},"get_running_config":{},"get_log":{},"get_active_node":{},"get_node_health":{},"get_stats":{},"node_probe_start":{},"node_probe_status":{},"core_update_check":{"variant":"string"},"core_update_start":{"variant":"string"},"core_update_status":{}}')
     os.exit(0)
 end
 
@@ -95,15 +95,17 @@ for k in ([[tag server server_port uuid security sni pbk sid
     header_protection_key content_padding_addition random_trailers disable_cookies
     rekey_after_time rekey_timeout reject_after_time keepalive_timeout max_handshake_attempts persistent_keepalive
     password obfs obfs_password obfs_min_packet_size obfs_max_packet_size insecure server_ports
-    transport path thost mode flow encryption enabled dedicated]]):gmatch("%S+") do NODE_FIELDS[k] = true end
+    username quic extra_headers
+    transport path thost mode flow encryption vhttp enabled dedicated]]):gmatch("%S+") do NODE_FIELDS[k] = true end
 
 local LAST_POOL_NODE_MSG = "Нельзя назначить выделенным последний узел общего пула: сначала нужен ещё хотя бы один обычный узел"
 
-local NODE_TYPES = { vless = true, hysteria2 = true, amneziawg = true, wireguard = true }
+local NODE_TYPES = { vless = true, hysteria2 = true, amneziawg = true, wireguard = true, masque = true, naive = true }
 local VLESS_SECURITY  = { [""] = true, none = true, tls = true, reality = true }
 local VLESS_TRANSPORT = { [""] = true, none = true, tcp = true, raw = true, ws = true, http = true,
                           httpupgrade = true, grpc = true, xhttp = true }
 local VLESS_FLOW = { [""] = true, ["xtls-rprx-vision"] = true, ["xtls-rprx-vision-udp443"] = true }
+local MASQUE_VHTTP = { auto = true, h3 = true, h2 = true }
 local VLESS_XHTTP_MODE = { auto = true, ["packet-up"] = true, ["stream-up"] = true, ["stream-one"] = true }
 
 -- AmneziaWG 3.x (core sing-box-lx >= 1.14.0-lx.32): padding and timing values are a
@@ -173,6 +175,18 @@ local function check_node_fields(node, section)
             ok, err = validate.reality_key(node.pbk)
             if not ok then return false, err end
         end
+    elseif ntype == "naive" then
+        -- NaiveProxy: login and password are optional (a server may be open), the TLS server name defaults to
+        -- the host; "quic" selects HTTP/3. extra_headers is the percent-encoded "Name: value" CRLF list.
+        for _, k in ipairs({ "username", "password" }) do
+            if node[k] ~= nil and node[k] ~= "" then
+                ok, err = validate.secret(node[k], k == "username" and "логин" or "пароль")
+                if not ok then return false, err end
+            end
+        end
+        ok, err = validate.host_opt(node.sni, "SNI");                                if not ok then return false, err end
+        ok, err = validate.one_of(node.quic, validate.FLAG, "quic");                 if not ok then return false, err end
+        ok, err = validate.extra_headers(node.extra_headers);                        if not ok then return false, err end
     elseif ntype == "amneziawg" or ntype == "wireguard" then
         local function key(k, label, required)
             local v = eff(node, section, k)
@@ -225,6 +239,26 @@ local function check_node_fields(node, section)
             ok, err = validate.one_of(node[k], { ["1"] = true, on = true, ["true"] = true, yes = true, ["0"] = true }, k)
             if not ok then return false, err end
         end
+    elseif ntype == "masque" then
+        -- Cloudflare WARP over MASQUE (core sing-box-lx >= 1.14.0-lx.32). Keys are base64 DER, not 32-byte
+        -- WireGuard keys: private_key = our EC key, peer_public_key = the endpoint's public key.
+        local function mkey(k, label)
+            local v = eff(node, section, k)
+            if v == "" then return false, "Не указан " .. label end
+            local kok, kerr = validate.masque_key(v)
+            if not kok then return false, label .. ": " .. kerr end
+            return true
+        end
+        ok, err = mkey("private_key", "приватный ключ");              if not ok then return false, err end
+        ok, err = mkey("peer_public_key", "публичный ключ endpoint'а"); if not ok then return false, err end
+        local addrs = eff(node, section, "local_address")
+        if not addrs:find("%S") then return false, "Не указан локальный адрес (IPv4 и/или IPv6 внутри туннеля)" end
+        ok, err = validate.ip_cidr_list(addrs)
+        if not ok then return false, "Локальный адрес: " .. err end
+        ok, err = validate.uint(eff(node, section, "mtu"), 576, 16000)
+        if not ok then return false, "MTU: " .. err end
+        ok, err = validate.host_opt(node.sni, "SNI"); if not ok then return false, err end
+        ok, err = validate.one_of(node.vhttp, MASQUE_VHTTP, "vhttp"); if not ok then return false, err end
     end
     return true
 end
@@ -368,7 +402,9 @@ if action == "status" then
             end
         end
     end
-    respond({ running = running, sub_updating = sub_updating, sub_result = sub_result, sb_version = sb_ver, db_mtime = db_mtime, db_label = db_label,
+    -- the core variant the panel keeps updating (lean / full, see singbox-core-update)
+    local core_variant = uci:get("singbox", "main", "core_variant") == "full" and "full" or "lean"
+    respond({ running = running, sub_updating = sub_updating, sub_result = sub_result, sb_version = sb_ver, core_variant = core_variant, db_mtime = db_mtime, db_label = db_label,
               db_updating = db_updating, db_result = db_result })
 
 elseif action == "get_config" then
@@ -898,7 +934,7 @@ elseif action == "node_probe_status" then
     respond(st)
 
 elseif action == "core_update_check" then
-    local p = io.popen("/usr/sbin/singbox-core-update check 2>/dev/null")
+    local p = io.popen("/usr/sbin/singbox-core-update check " .. (req.variant == "full" and "full" or "lean") .. " 2>/dev/null")
     local out = p and p:read("*a") or ""
     if p then p:close() end
     local d = json.parse(out)
@@ -911,7 +947,7 @@ elseif action == "core_update_start" then
     -- script is still starting; the script then takes its own lock and keeps the file current
     local f = io.open("/var/run/singbox-core-update.status", "w")
     if f then f:write("state=running\nstep=Запуск\nmsg=\n"); f:close() end
-    os.execute("(/usr/sbin/singbox-core-update run) </dev/null >/dev/null 2>&1 &")
+    os.execute("(/usr/sbin/singbox-core-update run " .. (req.variant == "full" and "full" or "lean") .. ") </dev/null >/dev/null 2>&1 &")
     respond({ status = "ok" })
 
 elseif action == "core_update_status" then
@@ -946,6 +982,23 @@ elseif action == "toggle_sub_node" then
     if not validate.FLAG[tostring(req.enabled)] then respond({ error = "enabled: ожидается 0 или 1" }) end
     local set, key = sub_off_set(), sec .. "|" .. tag
     set[key] = (tostring(req.enabled) == "0") or nil
+    sub_list_save("sub_disabled", set)
+    uci:save("singbox")
+    respond({ status = "ok" })
+
+elseif action == "toggle_all_sub_nodes" then
+    -- "Enable / disable all" for the nodes of every subscription in one call (the plain nodes are edited one by one)
+    if not validate.FLAG[tostring(req.enabled)] then respond({ error = "enabled: ожидается 0 или 1" }) end
+    local set = sub_off_set()
+    if tostring(req.enabled) == "1" then
+        set = {}
+    else
+        uci:foreach("singbox", "subscription", function(s)
+            for _, n in ipairs(sub_cache_nodes(s[".name"])) do
+                if type(n) == "table" and n.tag then set[s[".name"] .. "|" .. n.tag] = true end
+            end
+        end)
+    end
     sub_list_save("sub_disabled", set)
     uci:save("singbox")
     respond({ status = "ok" })

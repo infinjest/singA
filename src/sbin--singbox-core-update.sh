@@ -2,11 +2,15 @@
 # singbox-core-update — update the sing-box-lx core from the singA releases (lean builds of
 # Leadaxe/sing-box-lx made by .github/workflows/mirror-singbox.yml; the same source install.sh uses).
 # The release tag is the upstream tag plus "-singa-lean"; the archive name and the version the core
-# reports are derived from it, so this script needs no knowledge of the suffix.
+# reports are derived from it. Two variants, both from the releases of this repo: "lean" is the small build
+# (the latest release), "full" is the unchanged upstream sing-box-lx router build with NaiveProxy (tag
+# "<upstream tag>-full", v1.14.8-lx.52-full, the pair of the latest lean release; ~75 MB). The variant is
+# the argument, by default UCI singbox.main.core_variant (set by install.sh); after a successful update
+# the variant used is stored there, so the next update follows it.
 #
-#   singbox-core-update check   one JSON line: {"current":"…","latest":"…","update":true|false}
-#                               or {"error":"…"}
-#   singbox-core-update run     update in place; progress in $STATUS (rpcd: core_update_status)
+#   singbox-core-update check [lean|full]   one JSON line: {"current":"…","latest":"…","update":true|false,"variant":"lean|full"}
+#                                           or {"error":"…"}
+#   singbox-core-update run [lean|full]     update in place; progress in $STATUS (rpcd: core_update_status)
 #
 # Safeguards, in order: single instance; free space (RAM for the archive, flash for the binary)
 # is checked before anything is written; SHA256SUMS is verified when the release has one; the
@@ -25,6 +29,7 @@ STATUS="${STATUS:-/var/run/singbox-core-update.status}"
 LOCK="${LOCK:-/var/run/singbox-core-update.lock}"
 WORK="${WORK:-/tmp/singbox-core-update}"
 ARCH="linux-arm64"
+VARIANT_ARG=""            # lean | full from the command line, empty = the configured one
 TMP_MIN_KB=61440          # the archive is downloaded to /tmp (RAM-backed): ~30 MB, 60 MB to be safe
 MARGIN_KB=2048
 
@@ -38,13 +43,25 @@ fetch() {
     curl -fsL --local-port 57330-57334 --connect-timeout 10 --max-time "$_t" "$_url" -o "$_out" 2>/dev/null
 }
 
+# the core variant: the argument, else the configured one; "lean" (default, also for any unknown value) or "full"
+core_variant() {
+    case "${VARIANT_ARG:-$(uci -q get singbox.main.core_variant 2>/dev/null)}" in
+        full) echo full ;;
+        *)    echo lean ;;
+    esac
+}
+
 cur_version() { "$BIN" version 2>/dev/null | head -1 | sed 's/^sing-box version //'; }
 
-# prints the latest release tag ("v1.14.4-lx.36-singa-lean"), nothing on failure
+# prints the latest release tag of the variant ("v1.14.4-lx.36-singa-lean" / "v1.14.4-lx.36-full"), nothing on failure.
+# The latest release is the lean one; the full mirror of the same upstream tag is its pair
+# (v1.14.8-lx.52-singa-lean -> v1.14.8-lx.52-full)
 latest_tag() {
     mkdir -p "$WORK" || return 1
     fetch "https://api.github.com/repos/${SB_REPO}/releases/latest" "$WORK/latest.json" 20 || return 1
     _tag=$(grep '"tag_name"' "$WORK/latest.json" | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
+    case "$_tag" in *-singa-lean) ;; *) return 1 ;; esac
+    [ "$(core_variant)" = "full" ] && _tag="${_tag%-singa-lean}-full"
     case "$_tag" in
         v[0-9]*) case "$_tag" in *[!0-9A-Za-z._-]*) return 1 ;; esac; echo "$_tag" ;;
         *) return 1 ;;
@@ -71,9 +88,11 @@ cmd_check() {
         printf '{"error":"Не удалось проверить обновление: GitHub недоступен или релиз не найден"}\n'
         exit 0
     fi
+    _var=$(core_variant)
     _lat="${_tag#v}"
-    if [ "$_lat" = "$_cur" ]; then _upd=false; else _upd=true; fi
-    printf '{"current":"%s","latest":"%s","update":%s}\n' "$_cur" "$_lat" "$_upd"
+    # the full core is the upstream binary: it reports the version without the "-full" of the release tag
+    if [ "${_lat%-full}" = "$_cur" ]; then _upd=false; else _upd=true; fi
+    printf '{"current":"%s","latest":"%s","update":%s,"variant":"%s"}\n' "$_cur" "$_lat" "$_upd" "$_var"
 }
 
 # ── run ─────────────────────────────────────────────────────────────────────
@@ -106,8 +125,9 @@ cmd_run() {
     status running "Проверка версии" ""
     cur=$(cur_version)
     tag=$(latest_tag) || fail "Проверка версии" "Не удалось проверить обновление: GitHub недоступен или релиз не найден"
+    variant=$(core_variant)
     ver="${tag#v}"
-    if [ "$ver" = "$cur" ]; then
+    if [ "${ver%-full}" = "$cur" ]; then
         FINISHED=1; status done "" "Уже установлена последняя версия: $cur"; exit 0
     fi
 
@@ -161,7 +181,7 @@ cmd_run() {
 
     status running "Проверка нового ядра" ""
     newver=$("$BIN.new" version 2>/dev/null | head -1 | sed 's/^sing-box version //')
-    [ "$newver" = "$ver" ] || fail "Проверка нового ядра" "Новое ядро не запускается или сообщает другую версию (${newver:-нет ответа})"
+    [ "$newver" = "${ver%-full}" ] || fail "Проверка нового ядра" "Новое ядро не запускается или сообщает другую версию (${newver:-нет ответа})"
     if [ -f "$RUN_CONFIG" ]; then
         ENABLE_DEPRECATED_LEGACY_DNS_SERVERS=true ENABLE_DEPRECATED_OUTBOUND_DNS_RULE_ITEM=true \
         ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true "$BIN.new" check -c "$RUN_CONFIG" > "$WORK/check.log" 2>&1 \
@@ -199,12 +219,14 @@ cmd_run() {
     fi
     rm -f "$BIN.bak"
     FINISHED=1
+    [ "$(uci -q get singbox.main.core_variant 2>/dev/null)" = "$variant" ] || { uci -q set singbox.main.core_variant="$variant" && uci -q commit singbox; }
     status done "" "Ядро обновлено: $cur → $ver$note"
     exit 0
 }
 
+case "$2" in lean|full) VARIANT_ARG="$2" ;; esac
 case "$1" in
     check) cmd_check ;;
     run)   cmd_run ;;
-    *)     echo "usage: $0 check|run" >&2; exit 2 ;;
+    *)     echo "usage: $0 check|run [lean|full]" >&2; exit 2 ;;
 esac

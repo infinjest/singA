@@ -2,6 +2,7 @@
 # singA — Transparent Proxy Gateway Installer
 # Supports: OpenWrt snapshot (apk-based), MT7981/arm64 (Netis NX31, Xiaomi AX3000T, etc.)
 # Usage:    sh install.sh [--dry-run]
+#           SINGA_CORE=lean|full sh install.sh   (skips the question about the core variant)
 
 set -e
 
@@ -12,7 +13,7 @@ DRY_RUN=0
 SB_REPO="infinjest/singA"
 BRANCH="main"
 RAW_BASE="https://raw.githubusercontent.com/${SB_REPO}/${BRANCH}"
-SINGA_VERSION="0.11.0"
+SINGA_VERSION="0.11.1"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 log() { echo "[singA] $*"; }
@@ -116,11 +117,45 @@ ok "Dependencies handling complete"
 
 # ── 2. Download sing-box-lx ─────────────────────────────────────────────
 log "[2/8] Downloading sing-box-lx..."
-LATEST=$(curl -sL --max-time 15 \
-    "https://api.github.com/repos/${SB_REPO}/releases/latest" \
-    | grep '"tag_name"' | head -1 \
-    | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
-[ -n "$LATEST" ] || die "Cannot reach GitHub API — check internet connection"
+
+# Core variant. Both come from the releases of this repo (mirror-singbox.yml): lean = the small build, tag
+# "<upstream tag>-singa-lean" (the latest release, the default); full = the unchanged upstream sing-box-lx router
+# build, tag "<upstream tag>-full", with NaiveProxy but ~75 MB on flash. Asked once, the answer is kept in UCI
+# (singbox.main.core_variant): the panel and singbox-core-update update that variant unless another is picked.
+# SINGA_CORE=lean|full skips the question; without a terminal the answer is the installed variant, else lean.
+CORE_VARIANT="${SINGA_CORE:-}"
+case "$CORE_VARIANT" in lean|full|"") ;; *) die "SINGA_CORE must be 'lean' or 'full', got '${CORE_VARIANT}'" ;; esac
+if [ -z "$CORE_VARIANT" ]; then
+    CORE_PREV=$(uci -q get singbox.main.core_variant 2>/dev/null || true)
+    [ "$CORE_PREV" = "full" ] || CORE_PREV="lean"
+    CORE_ANS=""
+    if [ -t 0 ] || { [ -t 2 ] && [ -r /dev/tty ]; }; then
+        echo "        Core variant:" >&2
+        echo "          L  lean - small build (~43 MB), no NaiveProxy" >&2
+        echo "          F  full - upstream build with NaiveProxy (~75 MB): on devices with <=128 MB flash it may not fit" >&2
+        printf '        Choose [L/F] (Enter = %s): ' "$CORE_PREV" >&2
+        if [ -t 0 ]; then
+            read -r CORE_ANS || CORE_ANS=""
+        else
+            { read -r CORE_ANS < /dev/tty; } 2>/dev/null || CORE_ANS=""    # curl | sh: stdin is the pipe
+        fi
+    fi
+    case "$CORE_ANS" in
+        [Ff]|[Ff][Uu][Ll][Ll]) CORE_VARIANT="full" ;;
+        [Ll]|[Ll][Ee][Aa][Nn]) CORE_VARIANT="lean" ;;
+        "") CORE_VARIANT="$CORE_PREV" ;;
+        *) log "       Unrecognised answer '${CORE_ANS}', using ${CORE_PREV}"; CORE_VARIANT="$CORE_PREV" ;;
+    esac
+fi
+log "       Core variant: ${CORE_VARIANT}"
+
+# The latest release is the lean one (v1.14.8-lx.52-singa-lean); its pair, the full mirror of the same upstream
+# tag, is v1.14.8-lx.52-full
+LATEST=$(curl -sL --max-time 15 "https://api.github.com/repos/${SB_REPO}/releases/latest" \
+    | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
+case "$LATEST" in *-singa-lean) ;; *) die "Cannot find the latest core release — check the internet connection" ;; esac
+[ "$CORE_VARIANT" = "full" ] && LATEST="${LATEST%-singa-lean}-full"
+[ -n "$LATEST" ] || die "Cannot find a ${CORE_VARIANT} core release — check the internet connection"
 # the tag ends up in a URL and in an eval'ed command below: accept only what singbox-core-update accepts
 case "$LATEST" in
     v[0-9]*) case "$LATEST" in *[!0-9A-Za-z._-]*) die "Unexpected release tag: ${LATEST}" ;; esac ;;
@@ -128,28 +163,53 @@ case "$LATEST" in
 esac
 log "       Version: ${LATEST}"
 
-if [ "$DRY_RUN" != "1" ]; then
-    AVAIL_KB=$(df /overlay 2>/dev/null | awk 'NR==2{print $4}')
-    if [ -n "$AVAIL_KB" ] && [ "$AVAIL_KB" -lt 30720 ]; then
-        die "Not enough space in /overlay: ${AVAIL_KB} KB available, at least 30 MB required. Free up space and try again."
-    fi
-    [ -n "$AVAIL_KB" ] && log "       Free space in /overlay: ${AVAIL_KB} KB — OK"
-fi
-
-TARBALL_URL="https://github.com/${SB_REPO}/releases/download/${LATEST}/sing-box-${LATEST#v}-${ARCH}.tar.gz"
+SB_VER="${LATEST#v}"
+CORE_BASE="https://github.com/${SB_REPO}/releases/download/${LATEST}"
+TARBALL_URL="${CORE_BASE}/sing-box-${SB_VER}-${ARCH}.tar.gz"
 SB_TMP="/tmp/singa-sb"
 run "rm -rf ${SB_TMP} && mkdir -p ${SB_TMP}"
 # a progress bar on a terminal (the download is the longest pause of the install); silent otherwise
 CURL_PROGRESS="-s"; [ -t 2 ] && CURL_PROGRESS="-#"
-log "       Downloading sing-box-${LATEST#v}-${ARCH}.tar.gz..."
+log "       Downloading sing-box-${SB_VER}-${ARCH}.tar.gz..."
 run "curl -fL ${CURL_PROGRESS} --max-time 300 '${TARBALL_URL}' -o ${SB_TMP}/sb.tar.gz" || die "Download failed: ${TARBALL_URL}"
+if [ "$DRY_RUN" != "1" ]; then
+    # the archive is checked against the SHA256SUMS of the release when there is one
+    if command -v sha256sum >/dev/null 2>&1; then
+        if curl -fsL --max-time 20 "${CORE_BASE}/SHA256SUMS" -o "${SB_TMP}/SHA256SUMS" 2>/dev/null; then
+            SUM_WANT=$(awk -v a="sing-box-${SB_VER}-${ARCH}.tar.gz" '$2 == a || $2 == "*" a { print $1; exit }' "${SB_TMP}/SHA256SUMS")
+            if [ -n "$SUM_WANT" ]; then
+                SUM_HAVE=$(sha256sum "${SB_TMP}/sb.tar.gz" | awk '{print $1}')
+                [ "$SUM_WANT" = "$SUM_HAVE" ] || die "Checksum mismatch for the downloaded core: the archive is damaged or was replaced"
+                log "       Checksum OK"
+            else
+                log "       ~ no entry for the archive in SHA256SUMS, checksum not verified"
+            fi
+        else
+            log "       ~ SHA256SUMS not available, checksum not verified"
+        fi
+    fi
+    # Room on flash: the size of the binary comes from the archive listing, the old binary is replaced
+    # (its space is freed). Nothing is touched when it does not fit.
+    NEW_B=$(tar -tzvf "${SB_TMP}/sb.tar.gz" 2>/dev/null | awk '$NF ~ /(^|\/)sing-box$/ {print $3; exit}')
+    AVAIL_KB=$(df -k /overlay 2>/dev/null | awk 'NR==2{print $4}')
+    case "$NEW_B" in ''|*[!0-9]*) NEW_B="" ;; esac
+    if [ -n "$NEW_B" ] && [ -n "$AVAIL_KB" ]; then
+        OLD_KB=0; [ -f /usr/bin/sing-box ] && OLD_KB=$(( $(wc -c < /usr/bin/sing-box) / 1024 ))
+        NEED_KB=$(( NEW_B / 1024 + 1024 ))
+        if [ $((AVAIL_KB + OLD_KB)) -lt "$NEED_KB" ]; then
+            die "Not enough flash space: $((AVAIL_KB / 1024)) MB free (+$((OLD_KB / 1024)) MB of the old core), the ${CORE_VARIANT} core needs $((NEED_KB / 1024)) MB. Free up space or choose lean."
+        fi
+        log "       Free space in /overlay: $((AVAIL_KB / 1024)) MB, the core needs $((NEED_KB / 1024)) MB — OK"
+    fi
+fi
 log "       Unpacking..."
 run "tar -xzf ${SB_TMP}/sb.tar.gz -C ${SB_TMP} 2>/dev/null"
+run "rm -f ${SB_TMP}/sb.tar.gz"      # /tmp is RAM: free the archive before the binary is copied
 
 if [ "$DRY_RUN" != "1" ]; then
     SB_BIN=$(find "$SB_TMP" -name "sing-box" -type f 2>/dev/null | head -1)
     [ -n "$SB_BIN" ] || die "sing-box binary not found in archive"
-    cp "$SB_BIN" /usr/bin/sing-box
+    cp "$SB_BIN" /usr/bin/sing-box || die "Cannot write /usr/bin/sing-box (no space left?)"
     chmod 755 /usr/bin/sing-box
     rm -rf "$SB_TMP"
     ok "$(/usr/bin/sing-box version 2>/dev/null | head -1)"
@@ -253,7 +313,7 @@ cat > "${ACL_DIR}/singbox.json" << 'EOF'
         "add_node", "edit_node", "del_node", "set_settings",
         "add_rule", "del_rule",
         "add_host", "import_hosts", "del_host", "set_sub_cron",
-        "add_subscription", "update_sub", "toggle_sub_node", "toggle_sub_dedicated",
+        "add_subscription", "update_sub", "toggle_sub_node", "toggle_sub_dedicated", "toggle_all_sub_nodes",
         "apply", "update_rules", "check_connectivity", "get_running_config", "get_log",
         "core_update_check", "core_update_start", "node_probe_start"
       ]},
@@ -351,6 +411,14 @@ UCI
             fi
         fi
     fi
+    # the core variant chosen in step 2 (read by singbox-core-update and the panel)
+    if [ "$DRY_RUN" != "1" ]; then
+        uci set singbox.main.core_variant="${CORE_VARIANT}"
+        uci commit singbox
+    else
+        echo "        ~ uci set singbox.main.core_variant=${CORE_VARIANT}"
+    fi
+    ok "Core variant: ${CORE_VARIANT}"
 else
     echo "        ~ Skipping UCI setup (command 'uci' not found — pure Docker context?)"
 fi
@@ -395,12 +463,26 @@ else
     echo "        ~ Skipping service management (not a fully booted OpenWrt system)"
 fi
 
+# Cron lines come from the UCI settings (uninstall removes the lines, not the settings): rule databases
+# (cron_schedule, default weekly) and subscriptions (sub_cron, saved by the panel; none = no auto-update)
+cron_ok() { printf '%s' "$1" | grep -qE '^[0-9*/,-]+( [0-9*/,-]+){4}$'; }
 if command -v crontab >/dev/null 2>&1; then
-    if ! crontab -l 2>/dev/null | grep -qF "update-rules.sh"; then
-        run "(crontab -l 2>/dev/null; echo '0 4 * * 1 ${SING_BOX_DIR}/update-rules.sh >/dev/null 2>&1') | crontab -"
-        run "/etc/init.d/cron restart 2>/dev/null || true"
-        ok "Weekly blocklist update scheduled (Mon 04:00)"
+    RULES_CRON="0 4 * * 1"
+    if command -v uci >/dev/null 2>&1; then
+        _c=$(uci -q get singbox.main.cron_schedule 2>/dev/null || true)
+        cron_ok "$_c" && RULES_CRON="$_c"
     fi
+    if ! crontab -l 2>/dev/null | grep -qF "update-rules.sh"; then
+        run "(crontab -l 2>/dev/null; echo '${RULES_CRON} ${SING_BOX_DIR}/update-rules.sh >/dev/null 2>&1') | crontab -"
+        ok "Rule databases update scheduled (${RULES_CRON})"
+    fi
+    SUB_CRON=""
+    command -v uci >/dev/null 2>&1 && SUB_CRON=$(uci -q get singbox.main.sub_cron 2>/dev/null || true)
+    if cron_ok "$SUB_CRON" && ! crontab -l 2>/dev/null | grep -qF "singbox-sub-updater"; then
+        run "(crontab -l 2>/dev/null; echo '${SUB_CRON} /usr/sbin/singbox-sub-updater >/dev/null 2>&1') | crontab -"
+        ok "Subscription auto-update restored (${SUB_CRON})"
+    fi
+    run "/etc/init.d/cron restart 2>/dev/null || true"
 else
     echo "        ~ Skipping crontab setup (command 'crontab' not found)"
 fi
@@ -411,6 +493,21 @@ if [ -f /etc/crontabs/root ] && grep -q 'singbox-sub-updater.*reload' /etc/cront
     run "sed -i '/singbox-sub-updater/s#\\(singbox-sub-updater >/dev/null 2>&1\\);.*#\\1#' /etc/crontabs/root"
     run "/etc/init.d/cron restart 2>/dev/null || true"
     ok "Subscription auto-update crontab line migrated"
+fi
+
+# Subscriptions are refreshed right away (the cache lives in RAM and the install wiped it); the core is started
+# again when it was switched on (main.enabled=1): the init script then syncs the subscriptions itself
+if [ "$DRY_RUN" != "1" ] && command -v uci >/dev/null 2>&1 && [ -x /etc/init.d/sing-box ]; then
+    if [ "$(uci -q get singbox.main.enabled 2>/dev/null)" = "1" ]; then
+        log "       Starting sing-box..."
+        /etc/init.d/sing-box restart >/dev/null 2>&1 || true
+        sleep 2
+        if pidof sing-box >/dev/null 2>&1; then ok "sing-box started"; else echo "        ~ sing-box is not running: no enabled nodes yet (add one in the panel)"; fi
+    elif uci -q show singbox 2>/dev/null | grep -q '=subscription$'; then
+        log "       Updating subscriptions..."
+        /usr/sbin/singbox-sub-updater --no-reload >/dev/null 2>&1 || true
+        ok "Subscriptions updated"
+    fi
 fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────

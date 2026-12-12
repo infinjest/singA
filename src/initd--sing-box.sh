@@ -205,7 +205,17 @@ reload_service() {
         logger -t sing-box "Reload already in progress, skipping this call"
         return 0
     fi
-    "$COMPILER" || { flock -u 9; return 1; }
+    "$COMPILER"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        # no enabled node left (the compiler exits 2): the running core would go on serving the old config,
+        # so it is stopped (routing removed, LAN traffic goes direct); enabling a node starts it again
+        logger -t sing-box "No enabled nodes: stopping the core"
+        flock -u 9
+        /etc/init.d/sing-box stop
+        return 0
+    fi
+    [ "$rc" -eq 0 ] || { flock -u 9; return 1; }
     if [ ! -f "$RUN_CONFIG" ]; then flock -u 9; return 0; fi
     rc_procd start_service
     flock -u 9
